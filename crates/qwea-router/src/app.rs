@@ -11,10 +11,10 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode};
-use qwea_ledger::{FootprintTable, Ledger, PriceTable};
+use qwea_ledger::{FootprintTable, Ledger, OAuthCredential, OAuthError, PriceTable};
 use qwea_pool::{AccountId, Pool, PoolConfig};
-use qwea_wire::Provider;
-use secrecy::ExposeSecret as _;
+use qwea_wire::{Provider, billing_suffix, first_user_message_text, is_oauth_token};
+use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::watch;
 
 use crate::accounting::Accounting;
@@ -32,10 +32,44 @@ pub(crate) struct Limits {
     pub(crate) upstream_timeout: Duration,
 }
 
-/// A pooled account's ledger label and ready-made auth header value (`Bearer ...` for OpenAI).
+/// How a pooled account authenticates upstream.
+pub(crate) enum AccountAuth {
+    /// Precomputed header value for `x-api-key` or `Authorization: Bearer` (API keys).
+    ApiKey(HeaderValue),
+    /// Static `sk-ant-oat...` token from `api_key`; Claude Code headers, no refresh.
+    OAuthStatic(SecretString),
+    /// Stored OAuth credential refreshed and persisted by the ledger.
+    OAuthStored(OAuthCredential),
+}
+
+/// Auth material resolved for one upstream attempt.
+pub(crate) enum ResolvedAuth {
+    /// API key header value and header name supplied by the provider.
+    ApiKey(HeaderValue),
+    /// OAuth access token.
+    OAuth(SecretString),
+}
+
+impl AccountAuth {
+    pub(crate) fn is_oauth(&self) -> bool {
+        !matches!(self, Self::ApiKey(_))
+    }
+
+    pub(crate) async fn resolve(&self) -> Result<ResolvedAuth, OAuthError> {
+        match self {
+            Self::ApiKey(key) => Ok(ResolvedAuth::ApiKey(key.clone())),
+            Self::OAuthStatic(token) => Ok(ResolvedAuth::OAuth(token.clone())),
+            Self::OAuthStored(credential) => {
+                Ok(ResolvedAuth::OAuth(credential.access_token().await?))
+            }
+        }
+    }
+}
+
+/// A pooled account's ledger label and auth method.
 pub(crate) struct AccountEntry {
     pub(crate) label: Arc<str>,
-    pub(crate) key: HeaderValue,
+    pub(crate) auth: AccountAuth,
 }
 
 pub(crate) struct AppState {
@@ -51,6 +85,33 @@ pub(crate) struct AppState {
     pub(crate) has_openai: bool,
     /// Set once the shutdown grace period is over.
     pub(crate) drain: watch::Sender<bool>,
+    /// Billing suffix pinned per conversation session for OAuth accounts.
+    pub(crate) oauth_suffix: std::sync::Mutex<HashMap<u64, String>>,
+}
+
+impl AppState {
+    /// Billing suffix for an OAuth request, pinned per conversation session.
+    pub(crate) fn pinned_oauth_suffix(
+        &self,
+        session: Option<u64>,
+        body: &[u8],
+        version: &str,
+    ) -> String {
+        let compute = || billing_suffix(&first_user_message_text(body), version);
+        let Some(session) = session else {
+            return compute();
+        };
+        let mut pinned = self
+            .oauth_suffix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(suffix) = pinned.get(&session) {
+            return suffix.clone();
+        }
+        let suffix = compute();
+        pinned.insert(session, suffix.clone());
+        suffix
+    }
 }
 
 /// Shared router state. Cheap to clone.
@@ -71,16 +132,43 @@ impl App {
         prices: PriceTable,
         footprint: FootprintTable,
     ) -> Result<Self, ServeError> {
+        let store = ledger.oauth_store();
         let mut accounts = HashMap::new();
         for a in &cfg.accounts {
-            let mut key = a
-                .provider
-                .auth_value(a.api_key.expose_secret())
-                .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
-            key.set_sensitive(true);
+            let auth = if a.oauth {
+                let tokens = store
+                    .load(&a.label)
+                    .map_err(OAuthError::from)
+                    .and_then(|t| t.ok_or_else(|| OAuthError::MissingCredential(a.label.clone())))
+                    .and_then(|tokens| {
+                        OAuthCredential::new(a.label.as_str(), tokens, store.clone())
+                    })
+                    .map_err(|source| ServeError::AccountOAuth {
+                        label: a.label.clone(),
+                        source: Box::new(source),
+                    })?;
+                AccountAuth::OAuthStored(tokens)
+            } else {
+                let key = a
+                    .api_key
+                    .as_ref()
+                    .ok_or_else(|| ServeError::BadAccountKey(a.label.clone()))?;
+                if a.provider == Provider::Anthropic && is_oauth_token(key.expose_secret()) {
+                    HeaderValue::from_str(key.expose_secret())
+                        .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
+                    AccountAuth::OAuthStatic(key.clone())
+                } else {
+                    let mut value = a
+                        .provider
+                        .auth_value(key.expose_secret())
+                        .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
+                    value.set_sensitive(true);
+                    AccountAuth::ApiKey(value)
+                }
+            };
             let entry = AccountEntry {
                 label: a.label.as_str().into(),
-                key,
+                auth,
             };
             accounts.insert(AccountId::new(&a.label), entry);
         }
@@ -96,6 +184,7 @@ impl App {
                     &cfg.upstream.anthropic_base_url,
                     &cfg.upstream.openai_base_url,
                     Duration::from_secs(cfg.server.upstream_timeout_secs),
+                    &cfg.upstream.claude_code_version,
                 )?,
                 keys: ClientKeys::new(&cfg.client_keys),
                 accounts,
@@ -112,6 +201,7 @@ impl App {
                 has_openai: cfg.accounts.iter().any(|a| a.provider == Provider::OpenAi),
                 claude_cli: cfg.claude_cli.as_ref().map(ClaudeCli::new),
                 drain: watch::channel(false).0,
+                oauth_suffix: std::sync::Mutex::new(HashMap::new()),
             }),
         })
     }

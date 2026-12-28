@@ -88,7 +88,7 @@ impl Provider {
     /// The same source for another conversation.
     pub(crate) fn fork(&self) -> Self {
         Self(match &self.0 {
-            Kind::Api(c) => Kind::Api(c.clone()),
+            Kind::Api(c) => Kind::Api(c.fork()),
             Kind::ClaudeCode(c) => Kind::ClaudeCode(Box::new(c.fork())),
         })
     }

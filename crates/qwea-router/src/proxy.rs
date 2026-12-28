@@ -9,10 +9,13 @@ use futures_util::StreamExt as _;
 use http::Uri;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use jiff::Timestamp;
-use qwea_ledger::Backend;
+use qwea_ledger::{Backend, OAuthError};
 use qwea_pool::{AccountId, Lease, ModelKey, Outcome, Pick};
 use qwea_translate::{TranslateError, chat_to_messages, chat_wants_usage, messages_to_chat};
-use qwea_wire::{ChatProbe, Provider, RequestProbe, TokenCounts, force_include_usage};
+use qwea_wire::{
+    ChatProbe, Provider, RequestProbe, TokenCounts, force_include_usage, shape_oauth_request,
+    strip_mcp_tool_names_json,
+};
 
 use crate::accounting::{CLIENT_CLOSED, ClientGoneGuard, RecordTemplate, millis};
 use crate::api_error::{Wire, api_error, client_headers, wire_error};
@@ -37,6 +40,8 @@ enum Served {
         resp: reqwest::Response,
         attempts: u8,
         ttfb_ms: u64,
+        /// Selected account uses OAuth: rewrite `mcp_` tool names in the response.
+        oauth: bool,
     },
     /// Final non-2xx answer (upstream's or ours).
     Failed {
@@ -121,6 +126,8 @@ async fn dispatch(
     cross: Option<Cross>,
     model: &ModelKey,
     session: Option<u64>,
+    stream: bool,
+    shape_oauth: bool,
     mut pending: Option<&mut RecordTemplate>,
 ) -> Served {
     let s = &app.s;
@@ -206,6 +213,61 @@ async fn dispatch(
             t.account = entry.label.clone();
             t.attempts = attempts;
         }
+        let resolved = match entry.auth.resolve().await {
+            Ok(auth) => auth,
+            Err(e) => {
+                tracing::error!(account = %label, error = %e, "upstream OAuth credential failed");
+                let permanent = matches!(
+                    &e,
+                    OAuthError::Status { status, .. } if matches!(*status, 400..=403)
+                );
+                let outcome = if permanent {
+                    Outcome::Invalid
+                } else {
+                    Outcome::ServerFault
+                };
+                lease.report(model, outcome, Instant::now(), Timestamp::now());
+                if !last {
+                    exclude.push(label);
+                    continue;
+                }
+                let msg = if permanent {
+                    "upstream account rejected"
+                } else {
+                    "upstream OAuth token refresh failed"
+                };
+                return Served::Failed {
+                    response: wire_error(wire, StatusCode::BAD_GATEWAY, "api_error", msg),
+                    account: Some(entry.label.clone()),
+                    status: StatusCode::BAD_GATEWAY,
+                    attempts,
+                    ttfb_ms: 0,
+                };
+            }
+        };
+        let send_body = if entry.auth.is_oauth() && shape_oauth {
+            let version = s.upstream.claude_code_version();
+            let suffix = s.pinned_oauth_suffix(session, body, version);
+            match shape_oauth_request(body, version, Some(&suffix)) {
+                Ok(shaped) => Bytes::from(shaped),
+                Err(e) => {
+                    return Served::Failed {
+                        response: wire_error(
+                            wire,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            &format!("invalid request body: {e}"),
+                        ),
+                        account: Some(entry.label.clone()),
+                        status: StatusCode::BAD_REQUEST,
+                        attempts,
+                        ttfb_ms: 0,
+                    };
+                }
+            }
+        } else {
+            body.clone()
+        };
         let sent = Instant::now();
         let resp = match s
             .upstream
@@ -213,9 +275,10 @@ async fn dispatch(
                 provider,
                 method.clone(),
                 path,
-                &entry.key,
+                &resolved,
                 inbound,
-                body.clone(),
+                send_body,
+                stream,
             )
             .await
         {
@@ -292,6 +355,7 @@ async fn dispatch(
                 resp,
                 attempts,
                 ttfb_ms,
+                oauth: entry.auth.is_oauth(),
             };
         }
         let headers = resp.headers().clone();
@@ -383,6 +447,7 @@ async fn cross_json_answer(
     resp: reqwest::Response,
     lease: Lease,
     mut t: RecordTemplate,
+    oauth: bool,
 ) -> Response {
     let status = resp.status();
     let mut headers = client_headers(resp.headers());
@@ -397,19 +462,25 @@ async fn cross_json_answer(
             tracing::warn!(reason = f.message(), "upstream answer not read");
             wire_error(wire, bad_gateway, "api_error", f.message())
         }
-        None => match cross.body(&body) {
-            Ok(b) => {
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                let mut r = Response::new(Body::from(b));
-                *r.status_mut() = status;
-                *r.headers_mut() = headers;
-                r
+        None => {
+            let rewritten = oauth
+                .then(|| strip_mcp_tool_names_json(&body).ok())
+                .flatten();
+            let upstream = rewritten.as_deref().unwrap_or(&body);
+            match cross.body(upstream) {
+                Ok(b) => {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    let mut r = Response::new(Body::from(b));
+                    *r.status_mut() = status;
+                    *r.headers_mut() = headers;
+                    r
+                }
+                Err(e) => untranslatable(wire, &e),
             }
-            Err(e) => untranslatable(wire, &e),
-        },
+        }
     };
     if let Some(t) = gone.template.as_mut() {
         t.status = out.status().as_u16();
@@ -529,6 +600,8 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
         cross,
         &model,
         Some(session),
+        stream,
+        provider == Provider::Anthropic,
         gone.template.as_mut(),
     )
     .await;
@@ -560,6 +633,7 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
             resp,
             attempts,
             ttfb_ms,
+            oauth,
         } => {
             let status = resp.status();
             let mut out_headers = client_headers(resp.headers());
@@ -575,7 +649,7 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
                 (Provider::OpenAi, false) => BodyKind::ChatJson,
             };
             if let Some(c) = cross.filter(|_| !stream) {
-                return cross_json_answer(&app, wire, c, resp, lease, t).await;
+                return cross_json_answer(&app, wire, c, resp, lease, t, oauth).await;
             }
             let mut tap = TapBody::new(
                 resp.bytes_stream(),
@@ -585,6 +659,9 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
                 t,
                 app.s.accounting.clone(),
             );
+            if oauth {
+                tap = tap.with_oauth_rewrite();
+            }
             if let Some(c) = cross {
                 tap = tap.with_translator(c.stream());
             }
@@ -765,6 +842,8 @@ async fn forward_simple(
         None,
         &model,
         None,
+        false,
+        method == Method::POST,
         None,
     )
     .await

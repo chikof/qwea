@@ -41,6 +41,9 @@ pub enum LedgerError {
     /// The writer thread panicked before it could be joined.
     #[error("ledger writer thread panicked")]
     WriterPanicked,
+    /// A stored OAuth credential is malformed or unusable.
+    #[error("OAuth credential: {0}")]
+    OAuth(String),
 }
 
 #[cfg(test)]

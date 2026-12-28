@@ -1,8 +1,12 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use qwea_wire::ErrorBody;
-use reqwest::header::{HeaderMap, HeaderValue};
+use qwea_wire::{
+    DEFAULT_CLAUDE_CODE_VERSION, ErrorBody, billing_suffix, first_user_message_text,
+    is_oauth_token, oauth_headers, shape_oauth_request,
+};
+use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 
@@ -31,6 +35,10 @@ pub struct Client {
     http: reqwest::Client,
     url: Box<str>,
     key: HeaderValue,
+    /// OAuth mode: send Claude Code headers and shape request bodies.
+    oauth: bool,
+    /// Billing suffix pinned for this conversation's OAuth requests.
+    suffix: Arc<Mutex<Option<Box<str>>>>,
     /// The model can see images.
     pub(crate) vision: bool,
 }
@@ -47,6 +55,19 @@ impl Client {
     /// when `key` cannot be a header value, [`AgentError::Http`] when the HTTP client cannot be
     /// built.
     pub fn new(base: &str, key: &str) -> Result<Self, AgentError> {
+        Self::build(base, key, is_oauth_token(key))
+    }
+
+    /// Client authenticating with an Anthropic OAuth token. Unlike [`Client::new`], OAuth mode
+    /// is used even when the token does not carry the usual `sk-ant-oat` prefix.
+    ///
+    /// # Errors
+    /// The same as [`Client::new`].
+    pub fn oauth(base: &str, token: &str) -> Result<Self, AgentError> {
+        Self::build(base, token, true)
+    }
+
+    fn build(base: &str, key: &str, oauth: bool) -> Result<Self, AgentError> {
         let url = format!("{}/v1/messages", base.trim_end_matches('/'));
         let parsed = Url::parse(&url)
             .ok()
@@ -68,8 +89,27 @@ impl Client {
             http: http.build()?,
             url: url.into(),
             key,
+            oauth,
+            suffix: Arc::new(Mutex::new(None)),
             vision: true,
         })
+    }
+
+    /// Whether this client talks to Anthropic with an OAuth token.
+    #[must_use]
+    pub fn is_oauth(&self) -> bool {
+        self.oauth
+    }
+
+    fn token_str(&self) -> &str {
+        self.key.to_str().unwrap_or_default()
+    }
+
+    /// A copy for a forked conversation, with its own pinned billing suffix.
+    pub(crate) fn fork(&self) -> Self {
+        let mut copy = self.clone();
+        copy.suffix = Arc::new(Mutex::new(None));
+        copy
     }
 
     /// Ask the server's model list about `model` (llama.cpp answers): whether it sees images,
@@ -96,17 +136,18 @@ impl Client {
         struct Meta {
             n_ctx: Option<u64>,
         }
-        let body = self
+        let mut request = self
             .http
             .get(self.url.strip_suffix("messages")?.to_owned() + "models")
-            .header("x-api-key", &self.key)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .ok()?
-            .bytes()
-            .await
-            .ok()?;
+            .timeout(Duration::from_secs(3));
+        if self.oauth {
+            let headers =
+                oauth_headers(self.token_str(), false, DEFAULT_CLAUDE_CODE_VERSION).ok()?;
+            request = request.headers(headers);
+        } else {
+            request = request.header("x-api-key", &self.key);
+        }
+        let body = request.send().await.ok()?.bytes().await.ok()?;
         let entry = serde_json::from_slice::<Models>(&body)
             .ok()?
             .data
@@ -121,21 +162,59 @@ impl Client {
     /// POST `body` and read the streamed answer. Connect errors, 429, 529 and 5xx are retried
     /// up to three times, only while no response byte has been read.
     pub(crate) async fn turn(&self, body: Bytes, sink: &Sink) -> Result<Turn, AgentError> {
+        let body = if self.oauth {
+            let suffix = {
+                let mut pinned = self
+                    .suffix
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pinned.is_none() {
+                    let suffix = billing_suffix(
+                        &first_user_message_text(&body),
+                        DEFAULT_CLAUDE_CODE_VERSION,
+                    );
+                    *pinned = Some(suffix.into_boxed_str());
+                }
+                pinned.as_deref().unwrap_or_default().to_owned()
+            };
+            Bytes::from(shape_oauth_request(
+                &body,
+                DEFAULT_CLAUDE_CODE_VERSION,
+                Some(&suffix),
+            )?)
+        } else {
+            body
+        };
         let mut attempt = 0;
         loop {
-            let sent = self
-                .http
-                .post(&*self.url)
-                .header("x-api-key", &self.key)
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream")
-                .body(body.clone())
-                .send()
-                .await;
+            let sent = if self.oauth {
+                let mut headers =
+                    oauth_headers(self.token_str(), true, DEFAULT_CLAUDE_CODE_VERSION)
+                        .map_err(|_| AgentError::BadKey)?;
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                self.http
+                    .post(&*self.url)
+                    .headers(headers)
+                    .body(body.clone())
+                    .send()
+                    .await
+            } else {
+                self.http
+                    .post(&*self.url)
+                    .header("x-api-key", &self.key)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .body(body.clone())
+                    .send()
+                    .await
+            };
             let (wait, reason) = match sent {
                 Ok(resp) if resp.status().is_success() => {
-                    return stream_reader::read_turn(resp, sink).await;
+                    return stream_reader::read_turn(resp, sink, self.oauth).await;
                 }
                 Ok(resp) if retryable(resp.status()) && attempt < MAX_RETRIES => (
                     wait_for(resp.headers(), attempt),
@@ -331,5 +410,122 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert!(Client::new("ftp://x", "k").is_err());
         assert!(Client::new("nonsense", "k").is_err());
         assert!(Client::new("http://x", "bad\nkey").is_err());
+        assert!(
+            Client::new("http://x", "sk-ant-oat01-tok")
+                .expect("oauth")
+                .is_oauth()
+        );
+        assert!(!Client::new("http://x", "k").expect("key").is_oauth());
+        assert!(
+            Client::oauth("http://x", "plain")
+                .expect("explicit oauth")
+                .is_oauth()
+        );
+    }
+
+    const OAUTH_SSE: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp_read\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    #[tokio::test]
+    async fn oauth_sends_claude_code_headers_shapes_body_pins_suffix_and_strips_mcp() {
+        use qwea_wire::{CLAUDE_CODE_SYSTEM_PROMPT, billing_suffix};
+
+        let seen: Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |headers: HeaderMap, body: String| {
+                let record = record.clone();
+                async move {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&body).expect("request JSON");
+                    record.lock().expect("lock").push((headers, value));
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from(OAUTH_SSE))
+                        .expect("response")
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(l, app).await.expect("serve") });
+        let client = Client::new(&format!("http://{addr}"), "sk-ant-oat01-secret").expect("client");
+
+        let body = |first: &str| {
+            serde_json::json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 16,
+                "stream": true,
+                "system": "be nice",
+                "tools": [{"name": "read", "input_schema": {}}],
+                "messages": [{"role": "user", "content": first}]
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let first = "first message text long enough";
+        let turn = client
+            .turn(body(first).into(), &Sink::Null)
+            .await
+            .expect("turn");
+        let [ContentBlock::ToolUse { name, input, .. }] = &turn.message.content[..] else {
+            panic!("blocks: {:?}", turn.message.content);
+        };
+        assert_eq!(&**name, "read");
+        assert_eq!(input.get(), r#"{"path":"a"}"#);
+
+        // A second request with different first-message text keeps the pinned suffix.
+        client
+            .turn(body("different message text").into(), &Sink::Null)
+            .await
+            .expect("second turn");
+
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 2);
+        let (headers, value) = &seen[0];
+        assert_eq!(headers["authorization"], "Bearer sk-ant-oat01-secret");
+        assert!(headers.get("x-api-key").is_none());
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert_eq!(headers["accept"], "text/event-stream");
+        assert_eq!(
+            headers["user-agent"],
+            format!(
+                "claude-cli/{} (external, cli)",
+                qwea_wire::DEFAULT_CLAUDE_CODE_VERSION
+            )
+        );
+        assert_eq!(headers["x-app"], "cli");
+        let beta = headers["anthropic-beta"].to_str().expect("beta");
+        for flag in qwea_wire::OAUTH_BETAS {
+            assert!(beta.contains(flag), "{beta}");
+        }
+        let suffix = billing_suffix(first, qwea_wire::DEFAULT_CLAUDE_CODE_VERSION);
+        let system = value["system"].as_array().expect("system");
+        assert_eq!(system.len(), 3);
+        assert_eq!(
+            system[0]["text"],
+            format!(
+                "x-anthropic-billing-header: cc_version={}.{suffix}; cc_entrypoint=sdk-cli;",
+                qwea_wire::DEFAULT_CLAUDE_CODE_VERSION
+            )
+        );
+        assert_eq!(system[1]["text"], CLAUDE_CODE_SYSTEM_PROMPT);
+        assert_eq!(system[2]["text"], "be nice");
+        assert_eq!(value["tools"][0]["name"], "mcp_read");
+        assert_eq!(seen[1].1["system"][0]["text"], system[0]["text"]);
     }
 }

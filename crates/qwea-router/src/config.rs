@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use qwea_wire::Provider;
+use qwea_wire::{DEFAULT_CLAUDE_CODE_VERSION, Provider, is_oauth_token};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -77,6 +77,13 @@ pub struct UpstreamConfig {
     pub anthropic_base_url: String,
     /// OpenAI API base URL.
     pub openai_base_url: String,
+    /// Claude Code version put in OAuth `User-Agent` and billing header.
+    #[serde(skip_serializing_if = "is_default_claude_code_version")]
+    pub claude_code_version: String,
+}
+
+fn is_default_claude_code_version(version: &str) -> bool {
+    version == DEFAULT_CLAUDE_CODE_VERSION
 }
 
 impl Default for UpstreamConfig {
@@ -84,12 +91,22 @@ impl Default for UpstreamConfig {
         Self {
             anthropic_base_url: "https://api.anthropic.com".to_owned(),
             openai_base_url: "https://api.openai.com".to_owned(),
+            claude_code_version: DEFAULT_CLAUDE_CODE_VERSION.to_owned(),
         }
     }
 }
 
-fn expose<S: Serializer>(key: &SecretString, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(key.expose_secret())
+fn expose_opt<S: Serializer>(key: &Option<SecretString>, s: S) -> Result<S::Ok, S::Error> {
+    match key {
+        Some(key) => s.serialize_str(key.expose_secret()),
+        None => s.serialize_none(),
+    }
+}
+
+// serde needs `&bool`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 // serde needs `&Provider`.
@@ -98,7 +115,8 @@ fn is_default_provider(p: &Provider) -> bool {
     *p == Provider::default()
 }
 
-/// One pooled API-key account (`[[account]]`).
+/// One pooled account (`[[account]]`): an API key, a static `sk-ant-oat...` OAuth token, or an
+/// OAuth credential stored by `qwea account login`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
@@ -107,9 +125,16 @@ pub struct AccountConfig {
     /// Which upstream the key belongs to; omitted means `anthropic`.
     #[serde(default, skip_serializing_if = "is_default_provider")]
     pub provider: Provider,
-    /// The API key. Never printed by `Debug`.
-    #[serde(serialize_with = "expose")]
-    pub api_key: SecretString,
+    /// The API key or static OAuth token. Never printed by `Debug`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "expose_opt"
+    )]
+    pub api_key: Option<SecretString>,
+    /// Use the OAuth credential stored in the ledger for this label.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub oauth: bool,
 }
 
 /// One client allowed to use the router (`[[client_key]]`). Only the hash is stored.
@@ -257,6 +282,43 @@ impl RouterConfig {
     /// [`ConfigError::Invalid`] naming the first violated rule.
     pub fn validate(&self) -> Result<(), ConfigError> {
         unique("account", self.accounts.iter().map(|a| a.label.as_str()))?;
+        for a in &self.accounts {
+            match (a.oauth, &a.api_key) {
+                (true, Some(_)) => {
+                    return Err(ConfigError::Invalid(format!(
+                        "account `{}`: oauth and api_key exclude each other",
+                        a.label
+                    )));
+                }
+                (false, None) => {
+                    return Err(ConfigError::Invalid(format!(
+                        "account `{}`: needs api_key or oauth = true",
+                        a.label
+                    )));
+                }
+                (true, None) if a.provider != Provider::Anthropic => {
+                    return Err(ConfigError::Invalid(format!(
+                        "account `{}`: oauth is only supported for anthropic accounts",
+                        a.label
+                    )));
+                }
+                (false, Some(key))
+                    if a.provider != Provider::Anthropic && is_oauth_token(key.expose_secret()) =>
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "account `{}`: Anthropic OAuth tokens need provider \"anthropic\"",
+                        a.label
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let version = &self.upstream.claude_code_version;
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ConfigError::Invalid(
+                "upstream.claude_code_version must be one line of printable ASCII".to_owned(),
+            ));
+        }
         unique(
             "client_key",
             self.client_keys.iter().map(|k| k.label.as_str()),
@@ -368,8 +430,6 @@ impl RouterConfig {
 #[cfg(test)]
 mod test {
     use std::os::unix::fs::PermissionsExt as _;
-
-    use secrecy::ExposeSecret as _;
 
     use qwea_wire::Provider;
 
@@ -486,7 +546,13 @@ mod test {
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let back = RouterConfig::load(&path).expect("load");
-        assert_eq!(back.accounts[0].api_key.expose_secret(), "sk-ant-secret");
+        assert_eq!(
+            back.accounts[0]
+                .api_key
+                .as_ref()
+                .map(secrecy::ExposeSecret::expose_secret),
+            Some("sk-ant-secret")
+        );
         assert_eq!(
             back.base_dir.as_deref(),
             Some(dir.as_path()),

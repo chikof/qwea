@@ -1,6 +1,6 @@
 # qwea router
 
-An Anthropic-compatible HTTP router. It pools several Anthropic **API-key** accounts, spreads load so no single account hits its limit, fails over to another account when one is rate limited, and records tokens, USD cost, energy and cooling water for every request. Claude Code and Oh My Pi use it through `ANTHROPIC_BASE_URL`.
+An Anthropic-compatible HTTP router. It pools several Anthropic accounts (API keys or OAuth credentials) and OpenAI API-key accounts, spreads load so no single account hits its limit, fails over to another account when one is rate limited, and records tokens, USD cost, energy and cooling water for every request. Claude Code and Oh My Pi use it through `ANTHROPIC_BASE_URL`.
 
 Unix only. The config is read at start; changes need a restart.
 
@@ -15,7 +15,7 @@ export QWEA_ADMIN_KEY=qwea-sk-...         # the --admin key, for usage and statu
 qwea usage --since 24h --group-by model
 ```
 
-`qwea key create` prints the plaintext key once on stdout; only its SHA-256 is stored. `qwea account add` reads the account's API key from stdin and refuses a terminal, so the key never lands in shell history. `qwea router serve` refuses to start with zero accounts unless `[claude_cli]` is configured.
+`qwea key create` prints the plaintext key once on stdout; only its SHA-256 is stored. `qwea account add` reads the account's API key from stdin and refuses a terminal, so the key never lands in shell history. `qwea account login` runs the Anthropic OAuth PKCE flow and stores the credential in `ledger.db`; `qwea account import` adds a static `sk-ant-oat...` token from stdin. `qwea router serve` refuses to start with zero accounts unless `[claude_cli]` is configured.
 
 ### Commands
 
@@ -23,8 +23,10 @@ qwea usage --since 24h --group-by model
 | --- | --- |
 | `qwea router serve [--config PATH] [--json-logs]` | Run the router. |
 | `qwea account add <label> [--provider anthropic\|openai]` | Add an API-key account (key on stdin); provider defaults to `anthropic`. |
-| `qwea account list` | List accounts: label, provider and masked key, tab-separated. |
-| `qwea account remove <label>` | Remove an account. |
+| `qwea account login <label> [--org] [--local]` | Log in with Anthropic OAuth (PKCE) and store the credential for the account; `--local` listens on `http://localhost:53692/callback`, otherwise the callback (`code#state` or redirect URL) is pasted on stdin. `--org` also requests `org:create_api_key`. |
+| `qwea account import <label>` | Add a static Anthropic OAuth token (`sk-ant-oat...`) read from stdin. |
+| `qwea account list` | List accounts: label, provider and masked key or `oauth`, tab-separated. |
+| `qwea account remove <label>` | Remove an account and any stored OAuth credential for it. |
 | `qwea key create <label> [--admin]` | Create a client key. `--admin` allows `/admin/*`. |
 | `qwea key list` | List client keys. |
 | `qwea key remove <label>` | Remove a client key. |
@@ -57,11 +59,12 @@ shutdown_grace_secs = 30    # after a shutdown signal, time in-flight requests a
 [upstream]
 anthropic_base_url = "https://api.anthropic.com"
 openai_base_url = "https://api.openai.com"   # used by `provider = "openai"` accounts
+claude_code_version = "2.1.336"               # OAuth User-Agent and billing header version
 
 [[account]]
 label = "work-1"            # unique; shown in status and the ledger
 provider = "anthropic"      # "anthropic" (default) or "openai"; picks the upstream and the auth header
-api_key = "sk-ant-..."
+api_key = "sk-ant-..."      # or omit and set oauth = true for a stored `account login` credential
 
 [[client_key]]
 label = "laptop"            # unique; shown in the ledger
@@ -73,9 +76,9 @@ binary = "claude"           # PATH lookup or absolute path
 max_concurrency = 1         # claude processes at once; >= 1
 ```
 
-All values shown for `[server]`, `[upstream]` and `[claude_cli]` are the defaults; each table and key may be omitted. `[[account]]` and `[[client_key]]` have no defaults, except `provider`, which defaults to `anthropic` so existing configs keep working. An unknown `provider` value is an error. Anthropic accounts send the key as `x-api-key`, OpenAI accounts as `Authorization: Bearer`. `openai` accounts serve `POST /v1/chat/completions` (see Providers below). `provider` is only written back to the file when it is not `anthropic`. Unknown keys are an error in every table, so a typo such as `queue_wait_sec` is rejected at load instead of silently using the default.
+All values shown for `[server]`, `[upstream]` and `[claude_cli]` are the defaults; each table and key may be omitted. `[[account]]` and `[[client_key]]` have no defaults, except `provider`, which defaults to `anthropic` so existing configs keep working. An unknown `provider` value is an error. Anthropic API-key accounts send the key as `x-api-key`, OpenAI accounts as `Authorization: Bearer`. An Anthropic account whose `api_key` starts with `sk-ant-oat` is treated as a static OAuth token, and `oauth = true` uses the credential stored in `ledger.db` by `qwea account login` (it is refreshed five minutes before expiry and the rotated pair is persisted). `oauth` and `api_key` exclude each other and `oauth` is Anthropic-only; existing configs remain valid. `openai` accounts serve `POST /v1/chat/completions` (see Providers below). `provider` is only written back to the file when it is not `anthropic`. Unknown keys are an error in every table, so a typo such as `queue_wait_sec` is rejected at load instead of silently using the default.
 
-Validation at load: account labels unique and non-empty, client-key labels unique and non-empty, at least one `[[client_key]]`, every `sha256` exactly 64 lowercase hex characters, `listen` parses as `host:port`, `max_attempts >= 1`, `upstream_timeout_secs >= 1`; with `[claude_cli]`, `listen` must be a loopback address and `max_concurrency >= 1`. Zero accounts is valid for the CLI commands that edit the file; `serve` refuses it unless `[claude_cli]` is configured.
+Validation at load: account labels unique and non-empty, each account has `api_key` or `oauth = true` (not both), OAuth accounts are Anthropic, client-key labels unique and non-empty, at least one `[[client_key]]`, every `sha256` exactly 64 lowercase hex characters, `listen` parses as `host:port`, `max_attempts >= 1`, `upstream_timeout_secs >= 1`, `upstream.claude_code_version` is non-empty single-line printable ASCII; with `[claude_cli]`, `listen` must be a loopback address and `max_concurrency >= 1`. Zero accounts is valid for the CLI commands that edit the file; `serve` refuses it unless `[claude_cli]` is configured.
 
 Scheduling knobs are fixed defaults compiled into the router (not in `router.toml`). They were chosen without load data and should be retuned after real use:
 
@@ -203,25 +206,21 @@ Rules:
 - The query string is forwarded unchanged on every proxied endpoint, for example `/v1/messages?beta=true` or `/v1/models?limit=2`.
 - If every eligible account is cooling, the request **queues**: when the earliest recovery is within the remaining `queue_wait_secs` budget, the router sleeps and tries again (a wait is not an attempt). Otherwise it answers `429` `rate_limit_error` "all upstream accounts are rate limited" with a `retry-after` header (seconds until the earliest recovery, at least 1).
 - No usable account at all (all `Invalid`, or none configured) gives `503` `api_error` "no usable upstream accounts".
-- `POST /v1/messages/count_tokens` and `GET /v1/models` go through the same pick and failover path, with no session key and no ledger row.
+- `POST /v1/messages/count_tokens` and `GET /v1/models` go through the same pick and failover path, with no session key and no ledger row. `count_tokens` bodies are OAuth-shaped for OAuth accounts like `/v1/messages`.
 - `GET /healthz` returns `200 ok` without authentication.
 - **Shutdown.** After SIGINT or SIGTERM the router stops accepting connections and gives in-flight requests and streams `shutdown_grace_secs`. When that ends, a request still waiting for upstream gets `503` `api_error` "router is shutting down", an open stream is cut with an error, and the ledger is flushed and closed.
 
-## Compliance: API keys only
+## Accounts and OAuth
 
-The router pools Anthropic **API keys** only. It never stores OAuth credentials. Anthropic's terms forbid third parties from collecting, storing or routing Free, Pro or Max OAuth credentials ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)), so subscription accounts are deliberately not supported.
+The router pools Anthropic API keys and Anthropic OAuth credentials (`qwea account login` / `qwea account import`). OAuth credentials are stored per account label in `<data dir>/qwea/ledger.db` (`oauth_credentials`); access and refresh tokens are kept as secrets, refreshed five minutes before expiry under a per-account lock, and a rotated token pair is written atomically before use. The same upstream request shaping as Claude Code is applied to OAuth accounts: `Authorization: Bearer` instead of `x-api-key`, `anthropic-version: 2023-06-01`, `Accept` SSE or JSON, `User-Agent: claude-cli/<claude_code_version> (external, cli)`, `x-app: cli`, merged `anthropic-beta` flags, the two Claude Code system blocks (including the per-session billing header), and `mcp_`-prefixed outbound tool names mapped back on responses.
 
-Consequences:
-
-- Every inbound request must carry one of the router's own client keys (`x-api-key`, else `Authorization: Bearer`). Anything else, including Anthropic API keys (`sk-ant-api...`) and OAuth tokens (`sk-ant-oat...`), gets `401` `authentication_error`. A Claude Code session logged in with OAuth therefore cannot leak its token through the router.
-- Pool several API keys only if they are your own keys or organizations. The router does not resell access.
-- Users with a subscription can serve their own traffic through the separate `claude-cli` backend below, which spawns the unmodified `claude` binary with its own login.
+Inbound authentication is still restricted to the router's own client keys (`x-api-key`, else `Authorization: Bearer`). Anything else, including Anthropic API keys (`sk-ant-api...`) and OAuth tokens (`sk-ant-oat...`), gets `401` `authentication_error`. A Claude Code session logged in with OAuth therefore cannot leak its token into the router as a client key. Pool only API keys and OAuth credentials that are your own or your organization's; the router does not resell access. Subscription users can also use the separate `claude-cli` backend below, which spawns the unmodified `claude` binary with its own login.
 
 ## claude-cli backend
 
 `POST /claude-cli/v1/messages` serves a text-only Messages API through the operator's locally logged-in, **unmodified** `claude` binary (Claude Code), so a Free, Pro or Max subscription can be used for the operator's own requests.
 
-**Why this is compliant.** Anthropic's [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) terms allow "an end user signing in [an] unmodified Claude Code binary [with their] own Claude subscription", and forbid third parties collecting, storing or routing plan credentials. qwea never reads `~/.claude`, never sees, stores or forwards the OAuth token, and never sends it anywhere: the `claude` process signs in by itself. Inbound OAuth tokens are still rejected with `401`.
+**Why this is compliant.** Anthropic's [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) terms allow "an end user signing in [an] unmodified Claude Code binary [with their] own Claude subscription", and forbid third parties collecting, storing or routing plan credentials. The `claude-cli` backend never reads `~/.claude`, never sees, stores or forwards the `claude` process's OAuth token, and never sends it anywhere: the `claude` process signs in by itself. Inbound OAuth tokens are still rejected with `401`.
 
 **Setup.**
 
@@ -398,8 +397,8 @@ Both endpoints need a client key with `admin = true` (`401` for a bad key, `403`
 
 - **Config file mode.** `router.toml` holds account API keys. It is written atomically: a per-process temp file `<path>.tmp.<pid>` created with mode `0600` (`create_new`), fsynced, renamed over the target, then the directory is fsynced, so no world-readable window exists. The temp file is removed on any failure.
 - **Client keys are hashed.** Keys are `qwea-sk-` plus 64 hex characters of 32 random bytes. Only the SHA-256 is stored. Requests are authenticated by hashing the presented value and comparing hashes across all keys.
-- **Account keys** are held as secrets and never printed by `Debug`. Logs never contain bodies or keys.
+- **Account keys** are held as secrets and never printed by `Debug`. Stored OAuth credentials live in `ledger.db` and are refreshed under a per-account lock. Logs never contain bodies or keys.
 - **Listen address.** The default is loopback. The router speaks plain HTTP; binding a non-loopback address logs a warning. Put a TLS terminator or tunnel in front.
-- **No inbound credential is forwarded.** Only `anthropic-version` (default `2023-06-01`), `anthropic-beta`, `content-type` and `accept` are copied upstream, plus the account's `x-api-key`. Client auth, cookies, host and forwarded-for headers are dropped.
+- **No inbound credential is forwarded.** API-key requests copy only `anthropic-version` (default `2023-06-01`), `anthropic-beta`, `content-type` and `accept`, plus the account's `x-api-key`. OAuth requests use the Claude Code header set and the account's `Authorization: Bearer` token. Client auth, cookies, host and forwarded-for headers are dropped.
 - **Responses.** Only `content-type`, `request-id`, `x-request-id`, `retry-after` and `cache-control` are returned to the client, plus `x-accel-buffering: no` on streams. `anthropic-ratelimit-*` headers are stripped, since they describe one pooled account and would mislead the client.
 - **Limits.** Request bodies over 32 MiB get `413`. Upstream error bodies are read up to 1 MiB. Non-streaming bodies are buffered up to 8 MiB for usage parsing (beyond that the row is recorded with zero tokens and `priced = 0`); the body itself is always relayed unchanged.

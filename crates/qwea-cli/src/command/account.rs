@@ -1,11 +1,16 @@
-//! `qwea account add|list|remove`.
+//! `qwea account add|login|import|list|remove`.
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
 
+use qwea_ledger::{
+    OAUTH_LOCAL_REDIRECT_URI, OAuthError, OAuthLogin, OAuthRedirect, OAuthStore, OAuthTokens,
+    parse_callback,
+};
 use qwea_router::{AccountConfig, RouterConfig};
-use qwea_wire::Provider;
+use qwea_wire::{Provider, is_oauth_token};
 use secrecy::{ExposeSecret as _, SecretString};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::edit_config;
 use crate::cli_error::CliError;
@@ -61,7 +66,8 @@ pub(crate) fn add(config: &Path, label: &str, provider: Provider) -> Result<(), 
         cfg.accounts.push(AccountConfig {
             label: label.to_owned(),
             provider,
-            api_key,
+            api_key: Some(api_key),
+            oauth: false,
         });
         Ok(())
     })?;
@@ -69,14 +75,190 @@ pub(crate) fn add(config: &Path, label: &str, provider: Provider) -> Result<(), 
     Ok(())
 }
 
+/// Add a static OAuth token read from stdin (validated to start with `sk-ant-oat`).
+pub(crate) fn import(config: &Path, label: &str) -> Result<(), CliError> {
+    let token = read_key(label)?;
+    if !is_oauth_token(token.expose_secret()) {
+        return Err(CliError::NotOAuthToken);
+    }
+    edit_config(config, |cfg| {
+        if cfg.accounts.iter().any(|a| a.label == label) {
+            return Err(CliError::Duplicate {
+                kind: "account",
+                label: label.to_owned(),
+                path: config.to_owned(),
+            });
+        }
+        cfg.accounts.push(AccountConfig {
+            label: label.to_owned(),
+            provider: Provider::Anthropic,
+            api_key: Some(token),
+            oauth: false,
+        });
+        Ok(())
+    })?;
+    eprintln!("imported OAuth token for account `{label}` (restart the router to pick it up)");
+    Ok(())
+}
+
+/// Read a manual OAuth callback (`code#state` or the full redirect URL) from stdin.
+fn read_callback() -> Result<String, CliError> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("paste callback (`code#state` or redirect URL): ");
+        let _ = std::io::stderr().flush();
+    }
+    let mut input = String::new();
+    if stdin.is_terminal() {
+        stdin.read_line(&mut input).map_err(CliError::Stdin)?;
+    } else {
+        stdin
+            .lock()
+            .take(MAX_KEY_INPUT + 1)
+            .read_to_string(&mut input)
+            .map_err(CliError::Stdin)?;
+    }
+    if input.len() as u64 > MAX_KEY_INPUT {
+        return Err(CliError::BadKey);
+    }
+    if input.trim().is_empty() {
+        return Err(OAuthError::MissingCode.into());
+    }
+    Ok(input)
+}
+
+/// Accept one localhost callback request and return its full URL when the state matches.
+async fn wait_callback(
+    listener: &tokio::net::TcpListener,
+    expected_state: &str,
+) -> Result<String, CliError> {
+    let mut stream = {
+        let (stream, _) = listener.accept().await.map_err(CliError::Io)?;
+        stream
+    };
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).await.map_err(CliError::Io)?;
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+        if request.windows(4).any(|w| w == b"\r\n\r\n") || request.len() >= 32 * 1024 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&request);
+    let target = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("");
+    let full = if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_owned()
+    } else {
+        format!("http://localhost{target}")
+    };
+    let outcome = parse_callback(&full, expected_state);
+    let (status, body) = match &outcome {
+        Ok(_) => (
+            "200 OK",
+            "qwea: login complete; you can close this window.\n",
+        ),
+        Err(_) => (
+            "400 Bad Request",
+            "qwea: login callback was invalid or its state did not match.\n",
+        ),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+    match outcome {
+        Ok(_) => Ok(full),
+        Err(e) => Err(CliError::OAuth(e)),
+    }
+}
+
+/// Ensure the account is configured as an OAuth account and store the refreshed token pair.
+fn save_login(config: &Path, label: &str, tokens: &OAuthTokens) -> Result<(), CliError> {
+    edit_config(config, |cfg| {
+        if let Some(existing) = cfg.accounts.iter().find(|a| a.label == label) {
+            if !existing.oauth || existing.provider != Provider::Anthropic {
+                return Err(CliError::Duplicate {
+                    kind: "account",
+                    label: label.to_owned(),
+                    path: config.to_owned(),
+                });
+            }
+        } else {
+            cfg.accounts.push(AccountConfig {
+                label: label.to_owned(),
+                provider: Provider::Anthropic,
+                api_key: None,
+                oauth: true,
+            });
+        }
+        Ok(())
+    })?;
+    let store = OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?;
+    store.save(label, tokens)?;
+    Ok(())
+}
+
+/// `qwea account login`: PKCE OAuth login, store tokens in SQLite and configure the account.
+pub(crate) async fn login(
+    config: &Path,
+    label: &str,
+    org: bool,
+    local: bool,
+) -> Result<(), CliError> {
+    let redirect = if local {
+        OAuthRedirect::Local
+    } else {
+        OAuthRedirect::Manual
+    };
+    let login = OAuthLogin::new(org, redirect)?;
+    let listener = if local {
+        Some(
+            tokio::net::TcpListener::bind(("127.0.0.1", 53692))
+                .await
+                .map_err(CliError::Io)?,
+        )
+    } else {
+        None
+    };
+    println!("{}", login.authorize_url());
+    let callback = if let Some(listener) = listener {
+        eprintln!("waiting for callback on {OAUTH_LOCAL_REDIRECT_URI}");
+        wait_callback(&listener, login.state()).await?
+    } else {
+        if std::io::stdin().is_terminal() {
+            eprintln!("open the URL above, sign in, then paste the callback below");
+        } else {
+            eprintln!("open the URL above and pipe the callback from stdin");
+        }
+        read_callback()?
+    };
+    let code = parse_callback(&callback, login.state())?;
+    let tokens = login.exchange_code(&code).await?;
+    save_login(config, label, &tokens)?;
+    eprintln!("logged in account `{label}` (restart the router to pick it up)");
+    Ok(())
+}
+
 pub(crate) fn list(config: &Path) -> Result<(), CliError> {
     for a in &RouterConfig::load_for_edit(config)?.accounts {
-        println!(
-            "{}\t{}\t{}",
-            a.label,
-            a.provider,
-            mask(a.api_key.expose_secret())
-        );
+        let shown = if a.oauth {
+            "oauth".to_owned()
+        } else {
+            a.api_key
+                .as_ref()
+                .map_or_else(|| "(none)".to_owned(), |k| mask(k.expose_secret()))
+        };
+        println!("{}\t{}\t{}", a.label, a.provider, shown);
     }
     Ok(())
 }
@@ -94,6 +276,11 @@ pub(crate) fn remove(config: &Path, label: &str) -> Result<(), CliError> {
         }
         Ok(())
     })?;
+    let db = RouterConfig::data_dir().join("ledger.db");
+    if db.exists() {
+        let store = OAuthStore::open(&db)?;
+        store.delete(label)?;
+    }
     eprintln!("removed account `{label}` (restart the router to apply)");
     Ok(())
 }

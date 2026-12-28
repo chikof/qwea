@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use qwea_agent::{Agent, Client, Mode, Provider, Styles, is_loopback};
 use qwea_router::RouterConfig;
+use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Deserializer, de};
 
 use crate::admin_client::{default_base, key_on_argv};
@@ -259,6 +260,7 @@ impl Models {
     pub(crate) async fn connect(&self, target: &Target) -> Result<Connection, CliError> {
         let model = target.model.as_str();
         let mut warnings = Vec::new();
+        let mut oauth_env = false;
         let (base, key) = match &target.source {
             Source::ClaudeCode => {
                 return Ok(Connection {
@@ -271,12 +273,22 @@ impl Models {
                 url,
                 key_file: Some(file),
             } => (url.clone(), Some(read_key(file)?)),
-            // A server on this machine often wants no key, but the header needs a value.
-            Source::Url { url, .. } if is_local(url) => {
-                let key = self.key.clone().unwrap_or_else(|| "local".to_owned());
-                (url.clone(), Some(key))
+            Source::Url {
+                url,
+                key_file: None,
+            } => {
+                if let Some(key) = self.key.clone() {
+                    (url.clone(), Some(key))
+                } else if let Some(token) = qwea_ledger::env_oauth_token() {
+                    oauth_env = true;
+                    (url.clone(), Some(token.expose_secret().to_owned()))
+                } else if is_local(url) {
+                    // A server on this machine often wants no key, but the header needs a value.
+                    (url.clone(), Some("local".to_owned()))
+                } else {
+                    (url.clone(), None)
+                }
             }
-            Source::Url { url, .. } => (url.clone(), self.key.clone()),
             Source::Router => {
                 // Before the file is read: without a key it does not matter.
                 let key = self.key.clone().ok_or(CliError::NoClientKey)?;
@@ -294,7 +306,11 @@ impl Models {
                 "warning: --key is visible in `ps` and shell history; set QWEA_KEY instead".into(),
             );
         }
-        let mut client = Client::new(&base, &key)?;
+        let mut client = if oauth_env {
+            Client::oauth(&base, &key)?
+        } else {
+            Client::new(&base, &key)?
+        };
         let plain = reqwest::Url::parse(&base).is_ok_and(|u| u.scheme() == "http");
         if plain && !is_local(&base) {
             warnings.push(

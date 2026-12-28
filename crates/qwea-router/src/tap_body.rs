@@ -7,7 +7,10 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt as _};
 use qwea_pool::Lease;
-use qwea_wire::{ChatSseTap, SseUsageTap, parse_chat_usage, parse_message_usage};
+use qwea_wire::{
+    ChatSseTap, OAuthSseRewriter, SseUsageTap, parse_chat_usage, parse_message_usage,
+    strip_mcp_tool_names_json,
+};
 
 use crate::accounting::{Accounting, CLIENT_CLOSED, RecordTemplate, UPSTREAM_BROKE};
 use crate::cross::StreamTranslator;
@@ -59,6 +62,10 @@ pub(crate) struct TapBody {
     /// Cross-format: turns the upstream bytes into the client's format after the usage tap has
     /// read them, so the ledger sees the provider's own wire.
     translator: Option<StreamTranslator>,
+    /// OAuth response rewrite: strips `mcp_` from streaming `tool_use` block starts.
+    oauth_sse: Option<OAuthSseRewriter>,
+    /// OAuth non-streaming JSON response is rewritten whole once the body ends.
+    oauth_json: bool,
     template: RecordTemplate,
     accounting: Arc<Accounting>,
     _lease: Option<Lease>,
@@ -90,6 +97,8 @@ impl TapBody {
             ended: false,
             inner_done: false,
             translator: None,
+            oauth_sse: None,
+            oauth_json: false,
             template,
             accounting,
             _lease: lease,
@@ -99,6 +108,16 @@ impl TapBody {
     /// Translate the relayed stream. Usage is still read from the untranslated bytes.
     pub(crate) fn with_translator(mut self, t: StreamTranslator) -> Self {
         self.translator = Some(t);
+        self
+    }
+
+    /// Rewrite `mcp_`-prefixed tool names back to their unprefixed form for an OAuth account.
+    pub(crate) fn with_oauth_rewrite(mut self) -> Self {
+        match &self.mode {
+            Mode::Sse(_) => self.oauth_sse = Some(OAuthSseRewriter::new()),
+            Mode::Json { chat: false, .. } => self.oauth_json = true,
+            Mode::ChatSse(_) | Mode::Json { chat: true, .. } => {}
+        }
         self
     }
 }
@@ -125,22 +144,41 @@ impl Stream for TapBody {
             };
             return match polled {
                 Poll::Ready(Some(Ok(chunk))) => {
+                    let oauth_json = this.oauth_json;
+                    let mut stop_holding = false;
                     let out = match &mut this.mode {
                         Mode::Sse(tap) => {
                             tap.push(&chunk);
-                            chunk
+                            match &mut this.oauth_sse {
+                                Some(rewriter) => Bytes::from(rewriter.push(&chunk)),
+                                None => chunk,
+                            }
                         }
                         Mode::ChatSse(tap) => tap.push(chunk),
                         Mode::Json { buf, overflow, .. } => {
                             if !*overflow && buf.len() + chunk.len() <= JSON_CAP {
                                 buf.extend_from_slice(&chunk);
+                                if oauth_json {
+                                    continue;
+                                }
+                                chunk
                             } else {
                                 *overflow = true;
-                                buf.clear();
+                                if oauth_json {
+                                    stop_holding = true;
+                                    let mut held = std::mem::take(buf);
+                                    held.extend_from_slice(&chunk);
+                                    Bytes::from(held)
+                                } else {
+                                    buf.clear();
+                                    chunk
+                                }
                             }
-                            chunk
                         }
                     };
+                    if stop_holding {
+                        this.oauth_json = false;
+                    }
                     let out = match &mut this.translator {
                         Some(t) => Bytes::from(t.push(&out)),
                         None => out,
@@ -169,8 +207,22 @@ impl Stream for TapBody {
                     this.inner_done = true;
                     this.ended = true;
                     let mut rest = Vec::new();
-                    if let Mode::ChatSse(tap) = &mut this.mode {
-                        rest.extend_from_slice(&tap.flush());
+                    if std::mem::take(&mut this.oauth_json) {
+                        if let Mode::Json { buf, overflow, .. } = &this.mode
+                            && !*overflow
+                        {
+                            match strip_mcp_tool_names_json(buf) {
+                                Ok(b) => rest.extend(b),
+                                Err(_) => rest.extend_from_slice(buf),
+                            }
+                        }
+                    } else {
+                        if let Some(rewriter) = &mut this.oauth_sse {
+                            rest.extend(rewriter.finish());
+                        }
+                        if let Mode::ChatSse(tap) = &mut this.mode {
+                            rest.extend_from_slice(&tap.flush());
+                        }
                     }
                     if let Some(mut t) = this.translator.take() {
                         let mut out = t.push(&rest);

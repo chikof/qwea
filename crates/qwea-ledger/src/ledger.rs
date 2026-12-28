@@ -16,7 +16,7 @@ const BATCH_MAX: usize = 256;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ordered schema migrations; `PRAGMA user_version` holds how many have been applied.
-const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
 
 const MIGRATION_V1: &str = "
 CREATE TABLE usage (
@@ -45,6 +45,16 @@ CREATE INDEX usage_ts_ms ON usage (ts_ms);
 
 /// Rows from before v2 all came from pooled API keys.
 const MIGRATION_V2: &str = "ALTER TABLE usage ADD COLUMN backend TEXT NOT NULL DEFAULT 'api';";
+
+/// Stored Anthropic OAuth credentials for pooled accounts (v3).
+const MIGRATION_V3: &str = "
+CREATE TABLE oauth_credentials (
+    label TEXT PRIMARY KEY,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+";
 
 const INSERT: &str = "INSERT INTO usage (
     ts_ms, client, account, model, status, stream, attempts,
@@ -118,6 +128,12 @@ impl Ledger {
             },
             LedgerWriter { conn, rx, dropped },
         ))
+    }
+
+    /// Store for OAuth credentials in the same database file.
+    #[must_use]
+    pub fn oauth_store(&self) -> crate::OAuthStore {
+        crate::OAuthStore::from_path(Arc::clone(&self.path))
     }
 
     /// Queues `r` for writing. Never blocks: when the queue is full the record is dropped and
@@ -232,7 +248,7 @@ impl LedgerWriter {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), LedgerError> {
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), LedgerError> {
     // IMMEDIATE takes the write lock up front, so concurrent opens wait on `busy_timeout`
     // and the loser sees the winner's `user_version` instead of re-running a migration.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

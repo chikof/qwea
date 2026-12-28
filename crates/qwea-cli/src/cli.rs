@@ -77,6 +77,25 @@ pub(crate) enum AccountAction {
         #[arg(long, default_value = "anthropic", value_name = "anthropic|openai")]
         provider: Provider,
     },
+    /// Log in with Anthropic OAuth and store the credential for an account.
+    Login {
+        /// Unique account label.
+        label: String,
+        /// Also request the `org:create_api_key` scope.
+        #[arg(long)]
+        org: bool,
+        /// Listen on `http://localhost:53692/callback` instead of pasting the callback.
+        #[arg(long, conflicts_with = "manual")]
+        local: bool,
+        /// Paste the callback (`code#state` or full redirect URL) on stdin (default).
+        #[arg(long, conflicts_with = "local")]
+        manual: bool,
+    },
+    /// Add an Anthropic OAuth token read from stdin as a static account credential.
+    Import {
+        /// Unique account label.
+        label: String,
+    },
     /// List labels with provider and the last 4 characters of each key.
     List,
     /// Remove an account.

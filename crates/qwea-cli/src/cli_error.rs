@@ -10,6 +10,14 @@ pub(crate) enum CliError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Serve(#[from] ServeError),
+    #[error(transparent)]
+    Ledger(#[from] qwea_ledger::LedgerError),
+    #[error(transparent)]
+    OAuth(#[from] qwea_ledger::OAuthError),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("not an Anthropic OAuth token (expected `sk-ant-oat...`)")]
+    NotOAuthToken,
     #[error("cannot install signal handler: {0}")]
     Signal(std::io::Error),
     #[error("cannot read the current directory: {0}")]

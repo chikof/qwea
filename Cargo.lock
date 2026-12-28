@@ -2261,9 +2261,16 @@ dependencies = [
 name = "qwea-ledger"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "jiff",
  "qwea-wire",
+ "reqwest",
  "rusqlite",
+ "secrecy",
  "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.26",
  "tokio",
  "toml",
@@ -2335,6 +2342,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.26",
 ]
 

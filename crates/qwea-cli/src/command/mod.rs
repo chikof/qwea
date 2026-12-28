@@ -59,6 +59,13 @@ pub(crate) async fn run(cli: Cli) -> Result<(), CliError> {
         } => router_serve::run(&config, json_logs).await,
         Command::Account { action } => match action {
             AccountAction::Add { label, provider } => account::add(&config, &label, provider),
+            AccountAction::Login {
+                label,
+                org,
+                local,
+                manual: _,
+            } => account::login(&config, &label, org, local).await,
+            AccountAction::Import { label } => account::import(&config, &label),
             AccountAction::List => account::list(&config),
             AccountAction::Remove { label } => account::remove(&config, &label),
         },

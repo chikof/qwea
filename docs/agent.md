@@ -39,7 +39,7 @@ Router setup, accounts and config: `docs/router.md`. With the default router URL
 | `--claude-code` | off | Get answers from your own Claude Code CLI and its login (see Claude Code as the model). Conflicts with `--url`. |
 | `--context <tokens>` | from the server or the model name | Context window of the model. By default a non-Claude model's window is read from the server's `/v1/models` (llama.cpp reports it); otherwise it is 200k (with a warning), or 1M for names with `[1m]` or `-1m`. |
 | `--url <url>` | `http://<server.listen from the config>` | Router or API base URL. |
-| `--key <key>`, `QWEA_KEY` | none, required for the router and for a URL on another machine | Client key. Prefer the variable: a key on the command line is visible in `ps` and shell history, and the agent warns about it. |
+| `--key <key>`, `QWEA_KEY` | none, required for the router and for a URL on another machine unless an OAuth token env var is set | Client key, or an `sk-ant-oat...` token for direct Anthropic API access. Prefer the variable: a key on the command line is visible in `ps` and shell history, and the agent warns about it. With a `--url` and no key, `ANTHROPIC_OAUTH_TOKEN` else `CLAUDE_CODE_OAUTH_TOKEN` is used as an Anthropic OAuth token; the fallback is not used for the router, which rejects inbound OAuth tokens. |
 | `--config <path>`, `QWEA_CONFIG` | `<config dir>/qwea/router.toml` | Only read to find the default `--url`. |
 
 The agent refuses redirects (the key header would follow them) and warns when the key goes over plain `http` to a non-loopback host. It does not use an HTTP proxy for loopback URLs.
@@ -70,7 +70,7 @@ url = "https://api.anthropic.com"
 key_file = "~/keys/work"
 ```
 
-A model with neither `claude_code` nor `url` goes through the router. Without `model`, its name is the model name. A `url` on another machine needs a `key_file`, so that `QWEA_KEY` is not sent to the wrong service. A server on this machine gets `QWEA_KEY` if it is set. An unknown setting is an error.
+A model with neither `claude_code` nor `url` goes through the router. Without `model`, its name is the model name. A `url` on another machine needs a `key_file`, so that `QWEA_KEY` is not sent to the wrong service. A server on this machine gets `QWEA_KEY` if it is set. For direct Anthropic API access, pass `--url https://api.anthropic.com` with no key: `ANTHROPIC_OAUTH_TOKEN` (else `CLAUDE_CODE_OAUTH_TOKEN`) is used as an Anthropic OAuth token with Claude Code request shaping. A `--key` value or `key_file` starting with `sk-ant-oat` is also treated as an OAuth token. An unknown setting is an error.
 
 `qwea agent --model qwen` begins with that model and `/model qwen` switches to it in the middle of a conversation. `/model <name>` with a name that is not in the file asks for that model where the current one runs. The conversation goes on, but without the reasoning in earlier answers, which only the model that wrote it can read. If the new model holds less, the conversation is compacted before the next answer. The next request misses the prompt cache. Sub-agents started later use the new model. The switch lasts until you leave qwea.
 
@@ -458,11 +458,11 @@ Worker tokens count in the turn usage line and in `/usage`: native workers, also
 
 ### Terms of service
 
-qwea never implements a Claude.ai login and never reads, stores or asks for Claude credentials. The `claude-code` backend only starts your own, unmodified `claude` binary, which signs in with its own login; if `CLAUDE_CODE_OAUTH_TOKEN` is set in your environment it passes through to `claude` untouched.
+`qwea agent` does not implement an interactive Claude.ai login. The `claude-code` backend only starts your own, unmodified `claude` binary, which signs in with its own login and whose credential qwea never reads or stores; if `CLAUDE_CODE_OAUTH_TOKEN` is set in your environment it passes through to `claude` untouched. Separately, a direct API URL can authenticate with an Anthropic OAuth token from `ANTHROPIC_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `--key` or a key file, and the router can store an account's OAuth credential with `qwea account login` (`docs/router.md`).
 
 Anthropic's [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page for Claude Code lists the [Consumer Terms of Service](https://www.anthropic.com/legal/consumer-terms) for Free, Pro, Max and Ultra users and the [Commercial Terms of Service](https://www.anthropic.com/legal/commercial-terms) for Team, Enterprise and Claude API users; Claude Code usage is also subject to the [Usage Policy](https://www.anthropic.com/legal/aup). The same page allows an end user to sign in to the unmodified Claude Code binary with their own subscription, forbids third parties from collecting, storing or intermediating Claude.ai credentials, says running Claude Code in your own products or services needs the Commercial Terms, and says plan limits for Pro, Max and Ultra assume ordinary, individual usage. Anthropic may enforce its terms without notice.
 
-qwea is designed to stay within this (unmodified binary, your own login, no credential handling), but that is not legal advice or a guarantee. Up to `--max-workers` parallel headless `claude --print` runs on one login may not count as ordinary, individual usage, and the `--max-workers` default of 4 does not make them so. You are responsible for your use under your own terms. The router and the other backends use API keys only (`docs/router.md`).
+The `claude-code` backend is designed to stay within this (unmodified binary, your own login, no credential handling), but that is not legal advice or a guarantee. Up to `--max-workers` parallel headless `claude --print` runs on one login may not count as ordinary, individual usage, and the `--max-workers` default of 4 does not make them so. You are responsible for your use under your own terms and for pooling only accounts and credentials you are entitled to use (`docs/router.md`).
 
 ## Claude Code as the model
 

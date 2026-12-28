@@ -1,33 +1,10 @@
 # qwea
 
-An Anthropic-compatible router that pools API accounts, and a terminal coding agent, in one `qwea` binary. Written in Rust.
+Anthropic-compatible router. It pools several Anthropic accounts (API keys or OAuth credentials) and OpenAI API-key accounts, serves `POST /v1/messages` and `POST /v1/chat/completions` for any pooled model (requests and streams are translated when the client format is not the provider's), spreads load so no single account hits its limit, fails over on rate limits without the client noticing, and records tokens, USD cost, energy and cooling-water estimates for every request. Point Claude Code or Oh My Pi at it with `ANTHROPIC_BASE_URL`.
 
-```mermaid
-flowchart LR
-  C[Claude Code, Oh My Pi,<br>qwea agent] --> R[qwea router]
-  R --> A[Anthropic API keys]
-  R --> O[OpenAI API keys]
-  R --> L[(usage ledger)]
-```
+Inbound requests must use one of the router's own client keys; Anthropic API keys and OAuth tokens presented by clients are rejected with `401`. Pool only API keys and OAuth credentials that are your own or your organization's: `qwea account login` stores and refreshes an OAuth credential in the ledger, and `qwea account import` accepts a static OAuth token.
 
-**Status:** early. The router core (v0.3) is done and the agent (v0.4) is in progress. Unix only.
-
-## What you get
-
-**Router**
-
-- Serves `POST /v1/messages` and `POST /v1/chat/completions`, and translates requests and streams when the client format differs from the provider's.
-- Spreads load across accounts and fails over when one is rate limited.
-- Keeps a conversation on one account, so prompt caches keep working.
-- Records tokens, USD cost, and energy and cooling-water estimates for every request.
-
-**Agent**
-
-- Three modes: `chat`, `code` and `orchestrate` (parallel sub-agents).
-- Line REPL or full-screen terminal UI (`--tui`).
-- Asks before it writes, edits, runs commands or fetches web pages. Commands that only look can run without a question.
-- Sandboxed file changes (Linux 6.2+ with Landlock), `/undo`, and resumable sessions.
-- Runs through the router, the Anthropic API, a local model server, or your own Claude Code CLI.
+Subscribers can also route their own traffic through their locally logged-in, unmodified `claude` binary: the optional `[claude_cli]` backend at `http://127.0.0.1:7878/claude-cli` (text only, loopback and admin keys only, recorded as `value_usd`, not spend). See `docs/router.md`.
 
 ## Install
 
