@@ -26,7 +26,7 @@ flowchart LR
 - Three modes: `chat`, `code` and `orchestrate` (parallel sub-agents).
 - Line REPL or full-screen terminal UI (`--tui`).
 - Asks before it writes, edits, runs commands or fetches web pages. Commands that only look can run without a question.
-- Sandboxed file changes, `/undo`, and resumable sessions.
+- Sandboxed file changes (Linux 6.2+ with Landlock), `/undo`, and resumable sessions.
 - Runs through the router, the Anthropic API, a local model server, or your own Claude Code CLI.
 
 ## Install
@@ -43,6 +43,7 @@ cargo install --locked --path crates/qwea-cli
 ```sh
 qwea key create laptop --admin           # prints qwea-sk-... once
 qwea account add work-1 < ~/keys/work-1  # one API key per account, repeat as needed
+qwea key create me                       # second key, for the agent; prints once
 qwea router serve
 ```
 
@@ -57,10 +58,10 @@ Configuration, failover rules and estimate methodology: [docs/router.md](docs/ro
 
 ## Agent
 
-With the router running:
+With the router running (it reads keys at start, so create them first):
 
 ```sh
-export QWEA_KEY=qwea-sk-...      # from `qwea key create me`
+export QWEA_KEY=qwea-sk-...      # the `me` key
 qwea agent --mode chat -p "hi"   # one prompt
 qwea agent --tui                 # full-screen UI, code mode
 ```
