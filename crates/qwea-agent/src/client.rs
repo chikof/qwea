@@ -1,0 +1,335 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use qwea_wire::ErrorBody;
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Response, StatusCode, Url};
+use serde::Deserialize;
+
+use crate::agent_error::AgentError;
+use crate::loopback::is_loopback;
+use crate::sink::{AgentEvent, Sink};
+use crate::stream_reader::{self, Turn};
+
+/// Attempts after the first one.
+const MAX_RETRIES: usize = 3;
+/// Longest `retry-after` honoured.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// Backoff without a `retry-after` header.
+const BACKOFF: [Duration; MAX_RETRIES] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+/// Error bodies are read up to this size.
+const MAX_ERROR_BODY: usize = 1024 * 1024;
+
+/// Streaming client of an Anthropic-compatible `/v1/messages` endpoint (the qwea router or the
+/// API itself).
+#[derive(Clone, Debug)]
+pub struct Client {
+    http: reqwest::Client,
+    url: Box<str>,
+    key: HeaderValue,
+    /// The model can see images.
+    pub(crate) vision: bool,
+}
+
+fn retryable(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 529 || status.is_server_error()
+}
+
+impl Client {
+    /// Client for the API at `base` (`http://host:port`) authenticating with `key`.
+    ///
+    /// # Errors
+    /// [`AgentError::BadUrl`] when `base` is not an `http` or `https` URL, [`AgentError::BadKey`]
+    /// when `key` cannot be a header value, [`AgentError::Http`] when the HTTP client cannot be
+    /// built.
+    pub fn new(base: &str, key: &str) -> Result<Self, AgentError> {
+        let url = format!("{}/v1/messages", base.trim_end_matches('/'));
+        let parsed = Url::parse(&url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+            .ok_or_else(|| AgentError::BadUrl(base.into()))?;
+        let mut key = HeaderValue::from_str(key).map_err(|_| AgentError::BadKey)?;
+        key.set_sensitive(true);
+        // Redirects are refused: reqwest would forward the custom `x-api-key` header to any host.
+        let mut http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(300))
+            .user_agent(concat!("qwea-agent/", env!("CARGO_PKG_VERSION")));
+        if is_loopback(&parsed) {
+            // A configured HTTP proxy must not swallow requests to a local router.
+            http = http.no_proxy();
+        }
+        Ok(Self {
+            http: http.build()?,
+            url: url.into(),
+            key,
+            vision: true,
+        })
+    }
+
+    /// Ask the server's model list about `model` (llama.cpp answers): whether it sees images,
+    /// which is remembered, and its real context window. `None` when the server does not say,
+    /// or does not answer soon.
+    pub async fn probe(&mut self, model: &str) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Models {
+            data: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+            #[serde(default)]
+            aliases: Vec<String>,
+            meta: Option<Meta>,
+            architecture: Option<Architecture>,
+        }
+        #[derive(Deserialize)]
+        struct Architecture {
+            input_modalities: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            n_ctx: Option<u64>,
+        }
+        let body = self
+            .http
+            .get(self.url.strip_suffix("messages")?.to_owned() + "models")
+            .header("x-api-key", &self.key)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?
+            .bytes()
+            .await
+            .ok()?;
+        let entry = serde_json::from_slice::<Models>(&body)
+            .ok()?
+            .data
+            .into_iter()
+            .find(|m| m.id == model || m.aliases.iter().any(|a| a == model))?;
+        if let Some(a) = entry.architecture {
+            self.vision = a.input_modalities.iter().any(|m| m == "image");
+        }
+        entry.meta?.n_ctx.filter(|&n| n > 0)
+    }
+
+    /// POST `body` and read the streamed answer. Connect errors, 429, 529 and 5xx are retried
+    /// up to three times, only while no response byte has been read.
+    pub(crate) async fn turn(&self, body: Bytes, sink: &Sink) -> Result<Turn, AgentError> {
+        let mut attempt = 0;
+        loop {
+            let sent = self
+                .http
+                .post(&*self.url)
+                .header("x-api-key", &self.key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(body.clone())
+                .send()
+                .await;
+            let (wait, reason) = match sent {
+                Ok(resp) if resp.status().is_success() => {
+                    return stream_reader::read_turn(resp, sink).await;
+                }
+                Ok(resp) if retryable(resp.status()) && attempt < MAX_RETRIES => (
+                    wait_for(resp.headers(), attempt),
+                    format!("HTTP {}", resp.status().as_u16()),
+                ),
+                Ok(resp) => return Err(api_error(resp).await),
+                Err(e) if e.is_connect() && attempt < MAX_RETRIES => {
+                    (BACKOFF[attempt], AgentError::Http(e).to_string())
+                }
+                Err(e) => return Err(e.into()),
+            };
+            sink.emit(&AgentEvent::Retry {
+                wait_secs: wait.as_secs(),
+                reason: &reason,
+            });
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+        }
+    }
+}
+
+fn wait_for(headers: &HeaderMap, attempt: usize) -> Duration {
+    qwea_wire::retry_after(headers).map_or(BACKOFF[attempt], |d| d.min(MAX_WAIT))
+}
+
+async fn api_error(mut resp: Response) -> AgentError {
+    let status = resp.status();
+    let mut body = Vec::new();
+    // A failed read leaves a short body; the status alone still describes the error.
+    while body.len() < MAX_ERROR_BODY {
+        match resp.chunk().await {
+            Ok(Some(c)) => body.extend_from_slice(&c),
+            _ => break,
+        }
+    }
+    body.truncate(MAX_ERROR_BODY);
+    let (kind, message) = match ErrorBody::parse(&body) {
+        Some(e) if !e.error_type.is_empty() => (e.error_type, e.message),
+        _ => (
+            "api_error".to_owned(),
+            status.canonical_reason().unwrap_or("error").to_owned(),
+        ),
+    };
+    AgentError::Api {
+        status: status.as_u16(),
+        kind: kind.into(),
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+    use axum::routing::post;
+
+    use super::{Client, wait_for};
+    use crate::content_block::ContentBlock;
+    use crate::sink::Sink;
+
+    const SSE: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    async fn serve(first_status: StatusCode) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |headers: HeaderMap| async move {
+                assert_eq!(headers["x-api-key"], "k");
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        first_status,
+                        [(header::RETRY_AFTER, "0")],
+                        r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
+                    )
+                        .into_response();
+                }
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(SSE))
+                    .expect("response")
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(l, app).await.expect("serve") });
+        (format!("http://{addr}"), calls)
+    }
+
+    #[tokio::test]
+    async fn retries_529_once_then_streams() {
+        let (base, calls) = serve(StatusCode::from_u16(529).expect("status")).await;
+        let client = Client::new(&base, "k").expect("client");
+        let t = client.turn("{}".into(), &Sink::Null).await.expect("turn");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one failed call, one retry"
+        );
+        assert_eq!(t.counts.output, 3);
+        assert!(matches!(&t.message.content[..], [ContentBlock::Text { text }] if &**text == "ok"));
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_not_retried() {
+        let (base, calls) = serve(StatusCode::UNAUTHORIZED).await;
+        let client = Client::new(&base, "k").expect("client");
+        let err = client
+            .turn("{}".into(), &Sink::Null)
+            .await
+            .err()
+            .expect("err");
+        assert_eq!(err.to_string(), "overloaded_error (401): busy");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wait_is_retry_after_capped_at_60s_else_backoff() {
+        let mut h = HeaderMap::new();
+        assert_eq!(wait_for(&h, 0), Duration::from_secs(2));
+        assert_eq!(wait_for(&h, 1), Duration::from_secs(4));
+        assert_eq!(wait_for(&h, 2), Duration::from_secs(8));
+        h.insert("retry-after", "9999".parse().expect("value"));
+        assert_eq!(wait_for(&h, 0), Duration::from_secs(60));
+        h.insert("retry-after", "5".parse().expect("value"));
+        assert_eq!(wait_for(&h, 2), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn retry_emits_one_event_with_reason() {
+        let (base, _) = serve(StatusCode::from_u16(529).expect("status")).await;
+        let client = Client::new(&base, "k").expect("client");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        client
+            .turn("{}".into(), &Sink::Capture(log.clone()))
+            .await
+            .expect("turn");
+        let log = log.lock().expect("lock");
+        assert_eq!(
+            *log,
+            [
+                "Retry { wait_secs: 0, reason: \"HTTP 529\" }",
+                "TextDelta(\"ok\")"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cut_stream_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(
+                        SSE.replace("data: {\"type\":\"message_stop\"}\n\n", ""),
+                    ))
+                    .expect("response")
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(l, app).await.expect("serve") });
+        let client = Client::new(&format!("http://{addr}"), "k").expect("client");
+        let err = client
+            .turn("{}".into(), &Sink::Null)
+            .await
+            .err()
+            .expect("err");
+        assert!(err.is_transient(), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rejects_bad_url_and_key() {
+        assert!(Client::new("ftp://x", "k").is_err());
+        assert!(Client::new("nonsense", "k").is_err());
+        assert!(Client::new("http://x", "bad\nkey").is_err());
+    }
+}

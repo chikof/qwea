@@ -1,0 +1,26 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "schedule": ["* * * * 1"],
+  "packageRules": [
+    {
+      "description": "One weekly PR for updates that should not break anything",
+      "matchUpdateTypes": ["patch", "minor"],
+      "matchCurrentVersion": "!/^0/",
+      "groupName": "small updates"
+    },
+    {
+      "description": "Before 1.0 only a patch release is compatible",
+      "matchUpdateTypes": ["patch"],
+      "matchCurrentVersion": "/^0/",
+      "groupName": "small updates"
+    },
+    {
+      "description": "It follows the Rust of the devenv shell",
+      "matchFileNames": ["rust-toolchain.toml"],
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+ml_per_wh = 1.08            # Google 2025: 0.26 mL / 0.24 Wh, on-site cooling water
+
+[wh_per_mtok]
+input = 80.0                # => 80 uWh per input token
+output = 400.0
+cache_read_factor = 0.1
+
+[family_multiplier]
+haiku = 0.3
+sonnet = 1.0
+opus = 2.0
+fable = 3.0
+mythos = 3.0
+default = 1.0

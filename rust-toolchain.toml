@@ -1,0 +1,6 @@
+# Same rustc as the devenv shell (nixpkgs), so CI clippy matches local `check`.
+# devenv puts its own rustc on PATH and does not read this file.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

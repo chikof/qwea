@@ -1,0 +1,38 @@
+[package]
+name = "qwea-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "qwea"
+path = "src/main.rs"
+
+[dependencies]
+qwea-router.workspace = true
+qwea-agent.workspace = true
+qwea-proc.workspace = true
+qwea-ledger.workspace = true
+qwea-wire.workspace = true
+base64.workspace = true
+image.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+unicode-segmentation.workspace = true
+futures-util.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "process"] }
+tracing-subscriber.workspace = true
+

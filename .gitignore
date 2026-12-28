@@ -1,0 +1,21 @@
+# Local config and secrets
+.env
+.env.local
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Dependencies and build output (extend per stack)
+node_modules/
+target/
+dist/
+build/
+
+# devenv / direnv / pre-commit (installed by devenv git-hooks)
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+.direnv
+.pre-commit-config.yaml

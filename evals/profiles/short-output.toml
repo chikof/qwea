@@ -1,0 +1,6 @@
+# All commands show less of their output; the rest is in the saved file.
+[bash]
+stdout = 4096
+stderr = 4096
+failed_stdout = 4096
+failed_stderr = 4096
