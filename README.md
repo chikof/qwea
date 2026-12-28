@@ -1,61 +1,98 @@
 # qwea
 
-Anthropic-compatible router. It pools several Anthropic API-key accounts and OpenAI ones, serves `POST /v1/messages` and `POST /v1/chat/completions` for any pooled model (requests and streams are translated when the client format is not the provider's), spreads load so no single account hits its limit, fails over on rate limits without the client noticing, and records tokens, USD cost, energy and cooling-water estimates for every request. Point Claude Code or Oh My Pi at it with `ANTHROPIC_BASE_URL`.
+An Anthropic-compatible router that pools API accounts, and a terminal coding agent, in one `qwea` binary. Written in Rust.
 
-API keys only. Anthropic's terms forbid third parties from routing Free/Pro/Max OAuth credentials, so the router never stores them and rejects any inbound credential that is not one of its own client keys.
-
-Subscribers can route their own traffic through their locally logged-in, unmodified `claude` binary: the optional `[claude_cli]` backend at `http://127.0.0.1:7878/claude-cli` (text only, loopback and admin keys only, recorded as `value_usd`, not spend). See `docs/router.md`.
-
-Status: v0.3 "Router core" is done; v0.4 "Agent harness" is in progress. Unix only.
-
-## Quickstart
-
-```sh
-qwea key create laptop --admin           # prints qwea-sk-...
-qwea account add work-1 < ~/keys/work-1  # repeat per account
-qwea router serve
-ANTHROPIC_BASE_URL=http://127.0.0.1:7878 ANTHROPIC_AUTH_TOKEN=qwea-sk-... claude
-export QWEA_ADMIN_KEY=qwea-sk-...        # admin key from `qwea key create`
-qwea usage --since 24h --group-by model
+```mermaid
+flowchart LR
+  C[Claude Code, Oh My Pi,<br>qwea agent] --> R[qwea router]
+  R --> A[Anthropic API keys]
+  R --> O[OpenAI API keys]
+  R --> L[(usage ledger)]
 ```
 
-Details, config reference and methodology: `docs/router.md`.
+**Status:** early. The router core (v0.3) is done and the agent (v0.4) is in progress. Unix only.
+
+## What you get
+
+**Router**
+
+- Serves `POST /v1/messages` and `POST /v1/chat/completions`, and translates requests and streams when the client format differs from the provider's.
+- Spreads load across accounts and fails over when one is rate limited.
+- Keeps a conversation on one account, so prompt caches keep working.
+- Records tokens, USD cost, and energy and cooling-water estimates for every request.
+
+**Agent**
+
+- Three modes: `chat`, `code` and `orchestrate` (parallel sub-agents).
+- Line REPL or full-screen terminal UI (`--tui`).
+- Asks before it writes, edits, runs commands or fetches web pages. Commands that only look can run without a question.
+- Sandboxed file changes (Linux 6.2+ with Landlock), `/undo`, and resumable sessions.
+- Runs through the router, the Anthropic API, a local model server, or your own Claude Code CLI.
+
+## Install
+
+You need Rust (the version is pinned in `rust-toolchain.toml`) and a C toolchain.
+
+```sh
+git clone https://github.com/chikof/qwea && cd qwea
+cargo install --locked --path crates/qwea-cli
+```
+
+## Router
+
+```sh
+qwea key create laptop --admin           # prints qwea-sk-... once
+qwea account add work-1 < ~/keys/work-1  # one API key per account, repeat as needed
+qwea key create me                       # second key, for the agent; prints once
+qwea router serve
+```
+
+Then, in another shell:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:7878 ANTHROPIC_AUTH_TOKEN=qwea-sk-... claude
+QWEA_ADMIN_KEY=qwea-sk-... qwea usage --since 24h --group-by model
+```
+
+Configuration, failover rules and estimate methodology: [docs/router.md](docs/router.md).
 
 ## Agent
-`qwea agent` is a terminal agent for the router or the Anthropic API: `chat`, `code` (read, write, edit, bash, grep, glob; default) and `orchestrate` (parallel `native` or `claude-code` sub-agents). `write`, `edit` and `bash` ask first unless `--yes`; sessions are recorded for `--resume`.
+
+With the router running (it reads keys at start, so create them first):
 
 ```sh
-export QWEA_KEY=qwea-sk-...                # from `qwea key create me`
-qwea agent --mode chat -p "hi"             # one prompt
-qwea agent                                 # REPL, code mode
-qwea agent --mode orchestrate --yes        # sub-agents; qwea tools run without asking
+export QWEA_KEY=qwea-sk-...      # the `me` key
+qwea agent --mode chat -p "hi"   # one prompt
+qwea agent --tui                 # full-screen UI, code mode
 ```
 
-Flags, approvals, sessions, workers and the Claude terms note: `docs/agent.md`.
+Approvals only cover changes and web requests. The read tools never ask and can read any file your user can, so read [the guide](docs/agent.md) before you point the agent at a machine with secrets.
 
-## Layout
+## Accounts and terms
 
-| Path | Purpose |
-| --- | --- |
-| `crates/qwea-wire` | Provider enum and wire subset: usage, SSE usage tap, request probe, rate-limit headers |
-| `crates/qwea-translate` | Pure Messages and Chat Completions translation: requests, responses, SSE streams, errors |
-| `crates/qwea-ledger` | Price table, footprint estimate, SQLite usage ledger |
-| `crates/qwea-pool` | Account scheduling state machine |
-| `crates/qwea-proc` | Process-group kill/terminate and `claude` env scrubbing, shared by router and agent |
-| `crates/qwea-router` | axum proxy server |
-| `crates/qwea-agent` | Agent loop, tools, sessions and sub-agent workers behind `qwea agent` |
-| `crates/qwea-cli` | `qwea` binary |
-| `docs/agent.md` | `qwea agent` guide |
-| `docs/rust-style.md` | Code style, enforced by `rustfmt.toml` and the clippy lint table |
+The router pools **API keys only**, your own or your organization's. It never stores Claude subscription (OAuth) credentials, and it rejects any inbound credential that is not one of its own client keys. Anthropic's [terms](https://code.claude.com/docs/en/legal-and-compliance) forbid third parties from routing Free, Pro or Max credentials.
+
+To use your own subscription, the optional [`claude-cli` backend](docs/router.md#claude-cli-backend) and `qwea agent --claude-code` run your unmodified `claude` binary with its own login. You are responsible for using them within your terms.
 
 ## Development
 
 ```sh
-devenv shell   # or direnv allow
-check          # template self-checks + fmt, clippy, test, doc
+devenv shell   # or: direnv allow
+check          # self-checks, fmt, clippy, tests, docs
 ```
 
-Workflow: `CONTRIBUTING.md`.
+| Crate | Purpose |
+| --- | --- |
+| `qwea-cli` | The `qwea` binary |
+| `qwea-router` | axum proxy server |
+| `qwea-agent` | Agent loop, tools, sessions, sub-agents |
+| `qwea-pool` | Account scheduling state machine |
+| `qwea-translate` | Messages and Chat Completions translation |
+| `qwea-wire` | Wire types: usage, streams, rate-limit headers |
+| `qwea-ledger` | Prices, footprint estimates, SQLite ledger |
+| `qwea-proc` | Process-group handling and environment scrubbing |
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and [docs/rust-style.md](docs/rust-style.md) for code style.
 
 ## License
 
