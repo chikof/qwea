@@ -1,4 +1,5 @@
 # qwea
+Sign in with `qwea account login work --provider chatgpt`. Use `qwea agent --account work --model chatgpt/gpt-5` directly, or request `chatgpt/gpt-5` through the router. Subscription requests never fall back to metered OpenAI keys.
 
 An Anthropic-compatible router that pools API accounts, and a terminal coding agent, in one `qwea` binary. Written in Rust.
 

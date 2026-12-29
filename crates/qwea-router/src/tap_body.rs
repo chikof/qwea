@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt as _};
+use qwea_oauth::anthropic::{OAuthSseRewriter, strip_mcp_tool_names_json};
 use qwea_pool::Lease;
 use qwea_wire::{ChatSseTap, SseUsageTap, parse_chat_usage, parse_message_usage};
 
@@ -36,11 +37,14 @@ enum Mode {
         buf: Vec<u8>,
         overflow: bool,
         chat: bool,
+        /// OAuth non-streaming JSON response is rewritten whole once the body ends.
+        oauth: bool,
     },
 }
 
-/// Relays the upstream body byte for byte while reading usage out of it (the one exception is
-/// [`BodyKind::ChatSse`] with `strip_usage`). Dropping it, whether the stream ended or the
+/// Relays the upstream body byte for byte while reading usage out of it, before any OAuth
+/// tool-name rewriting, translation or [`BodyKind::ChatSse`] usage stripping.
+/// Dropping it, whether the stream ended or the
 /// client went away, writes the ledger row, so partial usage is never lost. A response cut
 /// short is recorded as [`CLIENT_CLOSED`] (client left first) or [`UPSTREAM_BROKE`] (read error,
 /// SSE `error` event, or end without `message_stop` / `[DONE]`) instead of the upstream 2xx; a
@@ -59,6 +63,8 @@ pub(crate) struct TapBody {
     /// Cross-format: turns the upstream bytes into the client's format after the usage tap has
     /// read them, so the ledger sees the provider's own wire.
     translator: Option<StreamTranslator>,
+    /// OAuth response rewrite: strips `mcp_` from streaming `tool_use` block starts.
+    oauth_sse: Option<OAuthSseRewriter>,
     template: RecordTemplate,
     accounting: Arc<Accounting>,
     _lease: Option<Lease>,
@@ -80,6 +86,7 @@ impl TapBody {
                 buf: Vec::new(),
                 overflow: false,
                 chat: kind == BodyKind::ChatJson,
+                oauth: false,
             },
         };
         Self {
@@ -90,6 +97,7 @@ impl TapBody {
             ended: false,
             inner_done: false,
             translator: None,
+            oauth_sse: None,
             template,
             accounting,
             _lease: lease,
@@ -99,6 +107,18 @@ impl TapBody {
     /// Translate the relayed stream. Usage is still read from the untranslated bytes.
     pub(crate) fn with_translator(mut self, t: StreamTranslator) -> Self {
         self.translator = Some(t);
+        self
+    }
+
+    /// Rewrite `mcp_`-prefixed tool names back to their unprefixed form for an OAuth account.
+    pub(crate) fn with_oauth_rewrite(mut self) -> Self {
+        match &mut self.mode {
+            Mode::Sse(_) => self.oauth_sse = Some(OAuthSseRewriter::new()),
+            Mode::Json {
+                chat: false, oauth, ..
+            } => *oauth = true,
+            Mode::ChatSse(_) | Mode::Json { chat: true, .. } => {}
+        }
         self
     }
 }
@@ -128,17 +148,36 @@ impl Stream for TapBody {
                     let out = match &mut this.mode {
                         Mode::Sse(tap) => {
                             tap.push(&chunk);
-                            chunk
+                            match &mut this.oauth_sse {
+                                Some(rewriter) => Bytes::from(rewriter.push(&chunk)),
+                                None => chunk,
+                            }
                         }
                         Mode::ChatSse(tap) => tap.push(chunk),
-                        Mode::Json { buf, overflow, .. } => {
-                            if !*overflow && buf.len() + chunk.len() <= JSON_CAP {
+                        Mode::Json {
+                            buf,
+                            overflow,
+                            oauth,
+                            ..
+                        } => {
+                            if *overflow {
+                                chunk
+                            } else if buf.len() + chunk.len() <= JSON_CAP {
                                 buf.extend_from_slice(&chunk);
+                                if *oauth {
+                                    continue;
+                                }
+                                chunk
                             } else {
                                 *overflow = true;
-                                buf.clear();
+                                let mut held = std::mem::take(buf);
+                                if *oauth && !held.is_empty() {
+                                    held.extend_from_slice(&chunk);
+                                    Bytes::from(held)
+                                } else {
+                                    chunk
+                                }
                             }
-                            chunk
                         }
                     };
                     let out = match &mut this.translator {
@@ -169,8 +208,22 @@ impl Stream for TapBody {
                     this.inner_done = true;
                     this.ended = true;
                     let mut rest = Vec::new();
-                    if let Mode::ChatSse(tap) = &mut this.mode {
-                        rest.extend_from_slice(&tap.flush());
+                    if let Mode::Json {
+                        buf,
+                        overflow: false,
+                        oauth,
+                        ..
+                    } = &mut this.mode
+                        && std::mem::take(oauth)
+                    {
+                        rest = strip_mcp_tool_names_json(buf).unwrap_or_else(|_| buf.clone());
+                    } else {
+                        if let Some(rewriter) = &mut this.oauth_sse {
+                            rest.extend(rewriter.finish());
+                        }
+                        if let Mode::ChatSse(tap) = &mut this.mode {
+                            rest.extend_from_slice(&tap.flush());
+                        }
                     }
                     if let Some(mut t) = this.translator.take() {
                         let mut out = t.push(&rest);
@@ -224,6 +277,7 @@ impl Drop for TapBody {
                 buf,
                 overflow,
                 chat,
+                ..
             } if broke.is_none() && !*overflow => {
                 let parsed = if *chat {
                     parse_chat_usage(buf)

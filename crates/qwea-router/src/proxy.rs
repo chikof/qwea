@@ -10,6 +10,8 @@ use http::Uri;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use jiff::Timestamp;
 use qwea_ledger::Backend;
+use qwea_oauth::OAuthError;
+use qwea_oauth::anthropic::{shape_oauth_request, strip_mcp_tool_names_json};
 use qwea_pool::{AccountId, Lease, ModelKey, Outcome, Pick};
 use qwea_translate::{TranslateError, chat_to_messages, chat_wants_usage, messages_to_chat};
 use qwea_wire::{ChatProbe, Provider, RequestProbe, TokenCounts, force_include_usage};
@@ -37,6 +39,8 @@ enum Served {
         resp: reqwest::Response,
         attempts: u8,
         ttfb_ms: u64,
+        /// Selected account uses OAuth: rewrite `mcp_` tool names in the response.
+        oauth: bool,
     },
     /// Final non-2xx answer (upstream's or ours).
     Failed {
@@ -121,6 +125,8 @@ async fn dispatch(
     cross: Option<Cross>,
     model: &ModelKey,
     session: Option<u64>,
+    stream: bool,
+    shape_oauth: bool,
     mut pending: Option<&mut RecordTemplate>,
 ) -> Served {
     let s = &app.s;
@@ -206,6 +212,58 @@ async fn dispatch(
             t.account = entry.label.clone();
             t.attempts = attempts;
         }
+        let resolved = match entry.auth.resolve().await {
+            Ok(auth) => auth,
+            Err(e) => {
+                tracing::error!(account = %label, error = %e, "upstream OAuth credential failed");
+                let permanent = matches!(&e, OAuthError::Status { status: 400..=403 });
+                let outcome = if permanent {
+                    Outcome::Invalid
+                } else {
+                    Outcome::ServerFault
+                };
+                lease.report(model, outcome, Instant::now(), Timestamp::now());
+                if !last {
+                    exclude.push(label);
+                    continue;
+                }
+                let msg = if permanent {
+                    "upstream account rejected"
+                } else {
+                    "upstream OAuth token refresh failed"
+                };
+                return Served::Failed {
+                    response: wire_error(wire, StatusCode::BAD_GATEWAY, "api_error", msg),
+                    account: Some(entry.label.clone()),
+                    status: StatusCode::BAD_GATEWAY,
+                    attempts,
+                    ttfb_ms: 0,
+                };
+            }
+        };
+        let send_body = if entry.auth.is_oauth() && shape_oauth {
+            let version = s.upstream.claude_code_version();
+            let suffix = s.pinned_oauth_suffix(session, body, version);
+            match shape_oauth_request(body, version, Some(&suffix)) {
+                Ok(shaped) => Bytes::from(shaped),
+                Err(e) => {
+                    return Served::Failed {
+                        response: wire_error(
+                            wire,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            &format!("invalid request body: {e}"),
+                        ),
+                        account: Some(entry.label.clone()),
+                        status: StatusCode::BAD_REQUEST,
+                        attempts,
+                        ttfb_ms: 0,
+                    };
+                }
+            }
+        } else {
+            body.clone()
+        };
         let sent = Instant::now();
         let resp = match s
             .upstream
@@ -213,9 +271,10 @@ async fn dispatch(
                 provider,
                 method.clone(),
                 path,
-                &entry.key,
+                &resolved,
                 inbound,
-                body.clone(),
+                send_body,
+                stream,
             )
             .await
         {
@@ -292,6 +351,7 @@ async fn dispatch(
                 resp,
                 attempts,
                 ttfb_ms,
+                oauth: provider == Provider::Anthropic && entry.auth.is_oauth(),
             };
         }
         let headers = resp.headers().clone();
@@ -315,6 +375,15 @@ async fn dispatch(
                 ),
                 account: Some(entry.label.clone()),
                 status: StatusCode::BAD_GATEWAY,
+                attempts,
+                ttfb_ms,
+            };
+        }
+        if provider == Provider::ChatGpt {
+            return Served::Failed {
+                response: wire_error(wire, status, "api_error", "subscription request failed"),
+                account: Some(entry.label.clone()),
+                status,
                 attempts,
                 ttfb_ms,
             };
@@ -383,6 +452,7 @@ async fn cross_json_answer(
     resp: reqwest::Response,
     lease: Lease,
     mut t: RecordTemplate,
+    oauth: bool,
 ) -> Response {
     let status = resp.status();
     let mut headers = client_headers(resp.headers());
@@ -397,19 +467,25 @@ async fn cross_json_answer(
             tracing::warn!(reason = f.message(), "upstream answer not read");
             wire_error(wire, bad_gateway, "api_error", f.message())
         }
-        None => match cross.body(&body) {
-            Ok(b) => {
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                let mut r = Response::new(Body::from(b));
-                *r.status_mut() = status;
-                *r.headers_mut() = headers;
-                r
+        None => {
+            let rewritten = oauth
+                .then(|| strip_mcp_tool_names_json(&body).ok())
+                .flatten();
+            let upstream = rewritten.as_deref().unwrap_or(&body);
+            match cross.body(upstream) {
+                Ok(b) => {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    let mut r = Response::new(Body::from(b));
+                    *r.status_mut() = status;
+                    *r.headers_mut() = headers;
+                    r
+                }
+                Err(e) => untranslatable(wire, &e),
             }
-            Err(e) => untranslatable(wire, &e),
-        },
+        }
     };
     if let Some(t) = gone.template.as_mut() {
         t.status = out.status().as_u16();
@@ -476,6 +552,44 @@ struct Call {
 }
 
 /// Dispatch `call`, relay the answer and record the usage row.
+async fn normalize_codex(
+    resp: reqwest::Response,
+    model: &str,
+    stream: bool,
+) -> Result<reqwest::Response, ()> {
+    use qwea_translate::CodexToChatStream;
+    let created = Timestamp::now().as_second().unsigned_abs();
+    let mut chunks = resp.bytes_stream();
+    let (body, mime) = if stream {
+        let mut decoder = CodexToChatStream::new(model, created);
+        let mapped = chunks
+            .map(Some)
+            .chain(futures_util::stream::once(async { None }))
+            .map(move |part| match part {
+                Some(Ok(bytes)) => decoder.push(&bytes).map_err(std::io::Error::other),
+                Some(Err(e)) => Err(std::io::Error::other(e)),
+                None => decoder
+                    .finish()
+                    .map(|()| Vec::new())
+                    .map_err(std::io::Error::other),
+            });
+        (reqwest::Body::wrap_stream(mapped), "text/event-stream")
+    } else {
+        let mut decoder = CodexToChatStream::collecting(model, created);
+        while let Some(chunk) = chunks.next().await {
+            decoder.push(&chunk.map_err(|_| ())?).map_err(|_| ())?;
+        }
+        (
+            reqwest::Body::from(decoder.into_json().map_err(|_| ())?),
+            "application/json",
+        )
+    };
+    let mut response = http::Response::new(body);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    Ok(response.into())
+}
 async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
     let Call {
         wire,
@@ -488,11 +602,20 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
         strip_usage,
         cross,
     } = call;
+    let body = if provider == Provider::ChatGpt {
+        match qwea_translate::chat_to_codex(&body) {
+            Ok(b) => Bytes::from(b),
+            Err(e) => return untranslatable(wire, &e),
+        }
+    } else {
+        body
+    };
     let model = ModelKey::new(&requested);
     let requested: Arc<str> = requested.as_str().into();
     let backend = match provider {
         Provider::Anthropic => Backend::Api,
         Provider::OpenAi => Backend::OpenAi,
+        Provider::ChatGpt => Backend::ChatGpt,
     };
     let started = Instant::now();
     let ts_ms = RecordTemplate::now_ms();
@@ -529,6 +652,8 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
         cross,
         &model,
         Some(session),
+        stream,
+        provider == Provider::Anthropic,
         gone.template.as_mut(),
     )
     .await;
@@ -560,8 +685,36 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
             resp,
             attempts,
             ttfb_ms,
+            oauth,
         } => {
             let status = resp.status();
+            let resp = if provider == Provider::ChatGpt {
+                let mut guard = ClientGoneGuard::new(
+                    template(account.clone(), CLIENT_CLOSED, attempts, ttfb_ms, None),
+                    app.s.accounting.clone(),
+                );
+                let result = normalize_codex(resp, &requested, stream).await;
+                guard.disarm();
+                match result {
+                    Ok(r) => r,
+                    Err(()) => {
+                        app.s.accounting.record(
+                            &template(account, 502, attempts, ttfb_ms, None),
+                            None,
+                            None,
+                            false,
+                        );
+                        return wire_error(
+                            wire,
+                            StatusCode::BAD_GATEWAY,
+                            "api_error",
+                            "invalid subscription response",
+                        );
+                    }
+                }
+            } else {
+                resp
+            };
             let mut out_headers = client_headers(resp.headers());
             let rid = request_id(&out_headers);
             if stream {
@@ -571,11 +724,11 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
             let kind = match (provider, stream) {
                 (Provider::Anthropic, true) => BodyKind::MessagesSse,
                 (Provider::Anthropic, false) => BodyKind::MessagesJson,
-                (Provider::OpenAi, true) => BodyKind::ChatSse { strip_usage },
-                (Provider::OpenAi, false) => BodyKind::ChatJson,
+                (Provider::OpenAi | Provider::ChatGpt, true) => BodyKind::ChatSse { strip_usage },
+                (Provider::OpenAi | Provider::ChatGpt, false) => BodyKind::ChatJson,
             };
             if let Some(c) = cross.filter(|_| !stream) {
-                return cross_json_answer(&app, wire, c, resp, lease, t).await;
+                return cross_json_answer(&app, wire, c, resp, lease, t, oauth).await;
             }
             let mut tap = TapBody::new(
                 resp.bytes_stream(),
@@ -585,6 +738,9 @@ async fn relay(app: App, uri: Uri, headers: HeaderMap, call: Call) -> Response {
                 t,
                 app.s.accounting.clone(),
             );
+            if oauth {
+                tap = tap.with_oauth_rewrite();
+            }
             if let Some(c) = cross {
                 tap = tap.with_translator(c.stream());
             }
@@ -629,15 +785,20 @@ pub(crate) async fn messages(
     // provider serves it.
     let (stream, session) = (probe.stream, probe.session_key());
     let model = probe.model;
-    let (provider, cross, body) =
-        if Provider::for_model(&model) == Provider::OpenAi && app.s.has_openai {
-            match messages_to_chat(&bytes) {
-                Ok(b) => (Provider::OpenAi, Some(Cross::ToMessages), Bytes::from(b)),
-                Err(e) => return untranslatable(wire, &e),
-            }
-        } else {
-            (Provider::Anthropic, None, bytes)
-        };
+    let (provider, cross, body) = if Provider::for_model(&model) == Provider::ChatGpt
+        || (Provider::for_model(&model) == Provider::OpenAi && app.s.has_openai)
+    {
+        match messages_to_chat(&bytes) {
+            Ok(b) => (
+                Provider::for_model(&model),
+                Some(Cross::ToMessages),
+                Bytes::from(b),
+            ),
+            Err(e) => return untranslatable(wire, &e),
+        }
+    } else {
+        (Provider::Anthropic, None, bytes)
+    };
     let call = Call {
         wire,
         provider,
@@ -687,7 +848,9 @@ pub(crate) async fn chat_completions(
     let (stream, wants_usage) = (probe.stream(), probe.wants_usage());
     let (model, session) = (probe.model.clone(), probe.session_key());
     drop(probe);
-    let (provider, cross, body, strip_usage) = if Provider::for_model(&model) == Provider::OpenAi {
+    let (provider, cross, body, strip_usage) = if Provider::for_model(&model) == Provider::ChatGpt {
+        (Provider::ChatGpt, None, bytes, stream && !wants_usage)
+    } else if Provider::for_model(&model) == Provider::OpenAi {
         // When the rewrite is impossible (upstream will reject the odd `stream_options` itself)
         // the body goes unchanged and the stream is relayed whole.
         let injected = (stream && !wants_usage)
@@ -751,8 +914,17 @@ async fn forward_simple(
             "request body too large",
         );
     };
-    let model = RequestProbe::parse(&bytes)
-        .map_or_else(|_| ModelKey::new(NO_MODEL), |p| ModelKey::new(&p.model));
+    if RequestProbe::parse(&bytes).is_ok_and(|p| p.model.starts_with("chatgpt/")) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "count_tokens unsupported for chatgpt",
+        );
+    }
+    let (model, session) = RequestProbe::parse(&bytes).map_or_else(
+        |_| (ModelKey::new(NO_MODEL), None),
+        |p| (ModelKey::new(&p.model), Some(p.session_key())),
+    );
     match dispatch(
         &app,
         Wire::Messages,
@@ -764,7 +936,9 @@ async fn forward_simple(
         Provider::Anthropic,
         None,
         &model,
-        None,
+        session,
+        false,
+        method == Method::POST,
         None,
     )
     .await

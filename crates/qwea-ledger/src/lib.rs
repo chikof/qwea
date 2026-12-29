@@ -9,6 +9,7 @@ mod footprint_table;
 mod ledger;
 mod ledger_error;
 mod nanodollars;
+mod oauth;
 mod price_table;
 mod usage_record;
 
@@ -18,5 +19,6 @@ pub use footprint_table::FootprintTable;
 pub use ledger::{Ledger, LedgerWriter};
 pub use ledger_error::LedgerError;
 pub use nanodollars::Nanodollars;
+pub use oauth::{OAuthStore, OAuthTokens};
 pub use price_table::PriceTable;
 pub use usage_record::{GroupBy, ParseGroupByError, UsageRecord, UsageRow};

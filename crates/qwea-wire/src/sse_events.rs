@@ -44,6 +44,7 @@ pub struct SseEvents {
     data: Vec<u8>,
     /// The event being read exceeded a limit; it is not delivered.
     skip_event: bool,
+    overflowed: bool,
 }
 
 fn field_value(v: &[u8]) -> &[u8] {
@@ -51,6 +52,11 @@ fn field_value(v: &[u8]) -> &[u8] {
 }
 
 impl SseEvents {
+    /// Whether any event exceeded a framing limit.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
     /// Empty parser.
     #[must_use]
     pub fn new() -> Self {
@@ -127,6 +133,7 @@ impl SseEvents {
         };
         if buf.len() + bytes.len() > max {
             self.skip_event = true;
+            self.overflowed = true;
             self.state = LineState::Skip;
             self.event.clear();
             // Release the memory now, not at the blank line.

@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use qwea_agent::{Agent, Client, Mode, Provider, Styles, is_loopback};
 use qwea_router::RouterConfig;
+use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Deserializer, de};
 
 use crate::admin_client::{default_base, key_on_argv};
@@ -39,6 +40,7 @@ struct Entry {
     /// Name of the model where it runs, when that is another one.
     model: Option<String>,
     claude_code: bool,
+    account: Option<String>,
     url: Option<String>,
     key_file: Option<PathBuf>,
     context: Option<u64>,
@@ -55,6 +57,25 @@ where
 
 fn is_local(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u))
+}
+
+fn direct_client(url: &str, key: Option<&str>) -> Result<Client, CliError> {
+    if let Some(key) = key {
+        return Ok(Client::new(url, key)?);
+    }
+    if is_local(url) {
+        // A server on this machine often wants no key, but the header needs a value.
+        return Ok(Client::new(url, "local")?);
+    }
+    // An arbitrary compatible server (including a remote router) must not get ambient credentials.
+    if url
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("https://api.anthropic.com")
+        && let Some(token) = qwea_oauth::env_oauth_token()
+    {
+        return Ok(Client::oauth(url, token.expose_secret())?);
+    }
+    Err(CliError::NoClientKey)
 }
 
 impl Settings {
@@ -85,6 +106,7 @@ impl Settings {
         Some(Target {
             model: e.model.clone().unwrap_or_else(|| name.to_owned()),
             source: match &e.url {
+                _ if e.account.is_some() => Source::Account(e.account.clone().unwrap_or_default()),
                 _ if e.claude_code => Source::ClaudeCode,
                 Some(url) => Source::Url {
                     url: url.clone(),
@@ -99,6 +121,11 @@ impl Settings {
 
 impl Entry {
     fn check(&self) -> Result<(), &'static str> {
+        if self.account.is_some()
+            && (self.url.is_some() || self.key_file.is_some() || self.claude_code)
+        {
+            return Err("account conflicts with url, key_file or claude_code");
+        }
         match &self.url {
             Some(_) if self.claude_code => Err("claude_code and url exclude each other"),
             Some(url) if self.key_file.is_none() && !is_local(url) => {
@@ -122,6 +149,7 @@ pub(crate) struct Target {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
+    Account(String),
     ClaudeCode,
     /// The one in `router.toml`.
     Router,
@@ -135,6 +163,7 @@ enum Source {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.source {
+            Source::Account(label) => write!(f, "{} through account {label}", self.model),
             Source::ClaudeCode => write!(f, "{} through Claude Code", self.model),
             Source::Router => write!(f, "{} through the router", self.model),
             Source::Url { url, .. } => write!(f, "{} at {url}", self.model),
@@ -186,7 +215,7 @@ impl Models {
         args: &AgentArgs,
         router: PathBuf,
         claude: PathBuf,
-    ) -> Self {
+    ) -> Result<Self, CliError> {
         let name = args.model.as_deref().or(settings.model.as_deref());
         let name = name.unwrap_or(DEFAULT);
         let mut current = settings.target(name).unwrap_or_else(|| Target {
@@ -194,7 +223,21 @@ impl Models {
             source: Source::Router,
             context: None,
         });
-        if args.claude_code {
+        if (args.account.is_some() && settings.models.contains_key(name))
+            || (matches!(current.source, Source::Account(_))
+                && (args.url.is_some() || args.claude_code))
+            || ((args.account.is_some() || matches!(current.source, Source::Account(_)))
+                && key_on_argv())
+        {
+            return Err(CliError::Settings(
+                router,
+                "account conflicts with named model overrides, --key, --url or --claude-code"
+                    .into(),
+            ));
+        }
+        if let Some(label) = &args.account {
+            current.source = Source::Account(label.clone());
+        } else if args.claude_code {
             current.source = Source::ClaudeCode;
         } else if let Some(url) = &args.url {
             current.source = Source::Url {
@@ -203,14 +246,14 @@ impl Models {
             };
         }
         current.context = args.context.or(current.context);
-        Self {
+        Ok(Self {
             settings,
             current,
             router,
             url: args.url.clone(),
             claude,
             key: args.key.clone(),
-        }
+        })
     }
 
     /// Whether the full-screen UI sends notifications.
@@ -259,7 +302,54 @@ impl Models {
     pub(crate) async fn connect(&self, target: &Target) -> Result<Connection, CliError> {
         let model = target.model.as_str();
         let mut warnings = Vec::new();
-        let (base, key) = match &target.source {
+        let chatgpt = model.starts_with("chatgpt/");
+        let invalid = || {
+            CliError::Settings(self.router.clone(),"expected matching stored OAuth account and model; chatgpt/<model> requires an account or the router".into())
+        };
+        if chatgpt
+            && (model.trim_end() == "chatgpt/"
+                || self.url.is_some()
+                || matches!(target.source, Source::Url { .. } | Source::ClaudeCode))
+        {
+            return Err(invalid());
+        }
+        let (base, mut client) = match &target.source {
+            Source::Account(label) => {
+                if self.url.is_some() || key_on_argv() {
+                    return Err(invalid());
+                }
+                let cfg = RouterConfig::load_for_edit(&self.router)?;
+                let account = cfg
+                    .accounts
+                    .iter()
+                    .find(|a| a.label == *label && a.oauth && a.api_key.is_none())
+                    .ok_or_else(invalid)?;
+                let store =
+                    qwea_ledger::OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?;
+                let client = match account.provider {
+                    qwea_wire::Provider::Anthropic if model.starts_with("claude-") => {
+                        Client::stored_claude(qwea_oauth::OAuthCredential::new(
+                            qwea_oauth::Anthropic::default(),
+                            label.as_str(),
+                            store,
+                        )?)?
+                    }
+                    qwea_wire::Provider::ChatGpt if chatgpt => Client::chatgpt(
+                        qwea_oauth::OAuthCredential::new(
+                            qwea_oauth::chatgpt::ChatGpt::default(),
+                            label.as_str(),
+                            store,
+                        )?,
+                        model,
+                    )?,
+                    _ => return Err(invalid()),
+                };
+                return Ok(Connection {
+                    provider: client.into(),
+                    window: target.context.unwrap_or_else(|| window_of(model)),
+                    warnings,
+                });
+            }
             Source::ClaudeCode => {
                 return Ok(Connection {
                     provider: Provider::claude_code(self.claude.clone()),
@@ -270,31 +360,28 @@ impl Models {
             Source::Url {
                 url,
                 key_file: Some(file),
-            } => (url.clone(), Some(read_key(file)?)),
-            // A server on this machine often wants no key, but the header needs a value.
-            Source::Url { url, .. } if is_local(url) => {
-                let key = self.key.clone().unwrap_or_else(|| "local".to_owned());
-                (url.clone(), Some(key))
-            }
-            Source::Url { url, .. } => (url.clone(), self.key.clone()),
+            } => (url.clone(), Client::new(url, &read_key(file)?)?),
+            Source::Url {
+                url,
+                key_file: None,
+            } => (url.clone(), direct_client(url, self.key.as_deref())?),
             Source::Router => {
                 // Before the file is read: without a key it does not matter.
-                let key = self.key.clone().ok_or(CliError::NoClientKey)?;
+                let key = self.key.as_deref().ok_or(CliError::NoClientKey)?;
                 let base = if let Some(url) = &self.url {
                     url.clone()
                 } else {
                     default_base(&RouterConfig::load_for_edit(&self.router)?.server.listen)
                 };
-                (base, Some(key))
+                let client = Client::new(&base, key)?;
+                (base, client)
             }
         };
-        let key = key.ok_or(CliError::NoClientKey)?;
         if key_on_argv() {
             warnings.push(
                 "warning: --key is visible in `ps` and shell history; set QWEA_KEY instead".into(),
             );
         }
-        let mut client = Client::new(&base, &key)?;
         let plain = reqwest::Url::parse(&base).is_ok_and(|u| u.scheme() == "http");
         if plain && !is_local(&base) {
             warnings.push(
@@ -303,7 +390,7 @@ impl Models {
         }
         // The API says neither the window nor that Claude sees images, so asking only costs time.
         let claude = model.starts_with("claude");
-        let probed = if claude {
+        let probed = if claude || chatgpt {
             None
         } else {
             client.probe(model).await
@@ -365,7 +452,7 @@ mod test {
             panic!("not the agent");
         };
         let settings = load(FILE).expect("settings");
-        Models::new(settings, &args, PathBuf::new(), "claude".into())
+        Models::new(settings, &args, PathBuf::new(), "claude".into()).expect("models")
     }
 
     #[test]

@@ -26,6 +26,15 @@ pub enum ServeError {
     /// An account key cannot be sent as an HTTP header value.
     #[error("account `{0}`: api_key is not a valid header value")]
     BadAccountKey(String),
+    /// A stored OAuth account could not be loaded or started.
+    #[error("account `{label}`: {source}")]
+    AccountOAuth {
+        /// Account label.
+        label: String,
+        /// Underlying OAuth error.
+        #[source]
+        source: Box<qwea_oauth::OAuthError>,
+    },
     /// `serve` needs at least one account, or `[claude_cli]`.
     #[error("no accounts configured (qwea account add <label> < keyfile)")]
     NoAccounts,

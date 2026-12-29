@@ -8,7 +8,9 @@ license.workspace = true
 
 [dependencies]
 qwea-wire.workspace = true
+jiff.workspace = true
 rusqlite.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

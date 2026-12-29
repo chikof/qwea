@@ -16,7 +16,8 @@ const BATCH_MAX: usize = 256;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ordered schema migrations; `PRAGMA user_version` holds how many have been applied.
-const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
+const MIGRATION_V4: &str = "ALTER TABLE oauth_credentials ADD COLUMN provider TEXT NOT NULL DEFAULT 'anthropic'; ALTER TABLE oauth_credentials ADD COLUMN account_id TEXT;";
 
 const MIGRATION_V1: &str = "
 CREATE TABLE usage (
@@ -45,6 +46,16 @@ CREATE INDEX usage_ts_ms ON usage (ts_ms);
 
 /// Rows from before v2 all came from pooled API keys.
 const MIGRATION_V2: &str = "ALTER TABLE usage ADD COLUMN backend TEXT NOT NULL DEFAULT 'api';";
+
+/// Stored Anthropic OAuth credentials for pooled accounts (v3).
+const MIGRATION_V3: &str = "
+CREATE TABLE oauth_credentials (
+    label TEXT PRIMARY KEY,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+";
 
 const INSERT: &str = "INSERT INTO usage (
     ts_ms, client, account, model, status, stream, attempts,
@@ -83,6 +94,50 @@ pub struct LedgerWriter {
     dropped: Arc<AtomicU64>,
 }
 
+pub(crate) fn open_database(path: &Path) -> Result<Connection, LedgerError> {
+    let io = |source| LedgerError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    // SQLite derives journal permissions from the database. Older usage-only ledgers may
+    // already exist with a permissive mode and an active WAL when an account logs in.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(io(e));
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if let Err(e) =
+                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(io(e));
+            }
+        }
+    }
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
 impl Ledger {
     /// Opens (creating if needed) the database at `path`, migrates it, and returns the queueing
     /// handle plus the writer to run on its own thread.
@@ -97,17 +152,7 @@ impl Ledger {
         path: &Path,
         capacity: usize,
     ) -> Result<(Self, LedgerWriter), LedgerError> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|source| LedgerError::Io {
-                path: dir.to_owned(),
-                source,
-            })?;
-        }
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        migrate(&mut conn)?;
+        let conn = open_database(path)?;
         let (tx, rx) = mpsc::channel(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         Ok((
@@ -118,6 +163,12 @@ impl Ledger {
             },
             LedgerWriter { conn, rx, dropped },
         ))
+    }
+
+    /// Store for OAuth credentials in the same database file.
+    #[must_use]
+    pub fn oauth_store(&self) -> crate::OAuthStore {
+        crate::OAuthStore::from_path(Arc::clone(&self.path))
     }
 
     /// Queues `r` for writing. Never blocks: when the queue is full the record is dropped and
@@ -232,7 +283,7 @@ impl LedgerWriter {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), LedgerError> {
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), LedgerError> {
     // IMMEDIATE takes the write lock up front, so concurrent opens wait on `busy_timeout`
     // and the loser sees the winner's `user_version` instead of re-running a migration.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -318,6 +369,20 @@ mod test {
         }
     }
 
+    #[test]
+    fn migrates_claude_subscription() {
+        let dir = TempDir::new();
+        let db = rusqlite::Connection::open(dir.db()).expect("db");
+        for sql in &MIGRATIONS[..3] {
+            db.execute_batch(sql).expect("schema");
+        }
+        db.execute_batch("PRAGMA user_version=3; INSERT INTO oauth_credentials(label,access_token,refresh_token,expires_at) VALUES ('a','access','refresh',100);").expect("seed");
+        let store = crate::OAuthStore::open(dir.db()).expect("upgrade");
+        let row = store.load("a").expect("load").expect("row");
+        assert_eq!(row.provider, qwea_wire::Provider::Anthropic);
+        assert_eq!(row.access_token(), "access");
+        assert!(row.account_id.is_none());
+    }
     fn rec(
         ts_ms: i64,
         account: &str,

@@ -13,6 +13,7 @@ version = "0.3.0"
 qwea-wire = { path = "crates/qwea-wire" }
 qwea-translate = { path = "crates/qwea-translate" }
 qwea-ledger = { path = "crates/qwea-ledger" }
+qwea-oauth = { path = "crates/qwea-oauth" }
 qwea-pool = { path = "crates/qwea-pool" }
 qwea-router = { path = "crates/qwea-router" }
 qwea-proc = { path = "crates/qwea-proc" }

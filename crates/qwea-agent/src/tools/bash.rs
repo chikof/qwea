@@ -170,6 +170,8 @@ fn prepare(cmd: impl Into<Command>, cwd: &Path) -> Command {
         // conversation and the session log.
         .env_remove("QWEA_KEY")
         .env_remove("QWEA_ADMIN_KEY")
+        .env_remove("ANTHROPIC_OAUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         // Bun, among others, prints shorter test reports to an agent.
         .env("AGENT", "1")
         .stdin(Stdio::null())
@@ -353,7 +355,12 @@ mod test {
     fn client_keys_are_removed_from_the_shell_env() {
         let cmd = prepare(std::process::Command::new("env"), Path::new("."));
         let envs: Vec<_> = cmd.as_std().get_envs().collect();
-        for key in ["QWEA_KEY", "QWEA_ADMIN_KEY"] {
+        for key in [
+            "QWEA_KEY",
+            "QWEA_ADMIN_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
             assert!(
                 envs.iter().any(|(k, v)| *k == key && v.is_none()),
                 "{key} not removed"

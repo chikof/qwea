@@ -1,8 +1,8 @@
 # Google Rust Style Guide formatting (docs/rust-style.md). Stable options only.
 max_width = 100
-hex_literal_case = "Lower"
 
 # Nightly-only, so off on stable. Enable if the project builds rustfmt on nightly;
 # otherwise review for it (one module per `use`, see docs/rust-style.md).
+# hex_literal_case = "Lower"
 # imports_granularity = "Module"
 # format_macro_matchers = true

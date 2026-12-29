@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use qwea_oauth::anthropic::strip_mcp_tool_prefix;
 use qwea_wire::{SseEvents, SseUsageTap, TokenCounts};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -134,6 +135,8 @@ pub(crate) struct Reader<'a> {
     /// A tool input did not parse. Fine when `max_tokens` cut it off (the block is dropped),
     /// a protocol error otherwise; `stop_reason` arrives after the block.
     cut_tool: bool,
+    /// OAuth response: strip the outbound `mcp_` prefix from tool names.
+    strip_mcp: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -147,7 +150,14 @@ impl<'a> Reader<'a> {
             done: false,
             failed: None,
             cut_tool: false,
+            strip_mcp: false,
         }
+    }
+
+    /// Strip a leading `mcp_` from inbound tool names (OAuth account).
+    pub(crate) fn with_strip_mcp(mut self, strip_mcp: bool) -> Self {
+        self.strip_mcp = strip_mcp;
+        self
     }
 
     /// The message is complete.
@@ -243,17 +253,25 @@ impl<'a> Reader<'a> {
                 signature: "".into(),
             },
             "redacted_thinking" => Slot::Redacted(b.data.clone().unwrap_or_default()),
-            "tool_use" => Slot::Tool {
-                id: b
-                    .id
-                    .clone()
-                    .ok_or(AgentError::Stream("tool_use without id"))?,
-                name: b
+            "tool_use" => {
+                let name = b
                     .name
                     .clone()
-                    .ok_or(AgentError::Stream("tool_use without name"))?,
-                json: String::new(),
-            },
+                    .ok_or(AgentError::Stream("tool_use without name"))?;
+                let name = if self.strip_mcp {
+                    strip_mcp_tool_prefix(&name).into()
+                } else {
+                    name
+                };
+                Slot::Tool {
+                    id: b
+                        .id
+                        .clone()
+                        .ok_or(AgentError::Stream("tool_use without id"))?,
+                    name,
+                    json: String::new(),
+                }
+            }
             _ => Slot::Skipped,
         };
         if self.blocks.len() <= i {
@@ -337,8 +355,9 @@ impl<'a> Reader<'a> {
 pub(crate) async fn read_turn(
     mut resp: reqwest::Response,
     sink: &Sink,
+    strip_mcp: bool,
 ) -> Result<Turn, AgentError> {
-    let mut reader = Reader::new(sink);
+    let mut reader = Reader::new(sink).with_strip_mcp(strip_mcp);
     while !reader.done {
         let Some(chunk) = resp.chunk().await? else {
             break;

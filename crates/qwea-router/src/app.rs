@@ -12,9 +12,11 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode};
 use qwea_ledger::{FootprintTable, Ledger, PriceTable};
+use qwea_oauth::anthropic::{billing_suffix, first_user_message_text, is_oauth_token};
+use qwea_oauth::{OAuthCredential, OAuthError};
 use qwea_pool::{AccountId, Pool, PoolConfig};
 use qwea_wire::Provider;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::watch;
 
 use crate::accounting::Accounting;
@@ -32,10 +34,47 @@ pub(crate) struct Limits {
     pub(crate) upstream_timeout: Duration,
 }
 
-/// A pooled account's ledger label and ready-made auth header value (`Bearer ...` for OpenAI).
+/// How a pooled account authenticates upstream.
+pub(crate) enum AccountAuth {
+    /// Precomputed header value for `x-api-key` or `Authorization: Bearer` (API keys).
+    ApiKey(HeaderValue),
+    /// Static `sk-ant-oat...` token from `api_key`; Claude Code headers, no refresh.
+    OAuthStatic(SecretString),
+    /// Stored OAuth credential refreshed and persisted by the ledger.
+    OAuthStored(OAuthCredential),
+    ChatGpt(OAuthCredential<qwea_oauth::chatgpt::ChatGpt>),
+}
+
+/// Auth material resolved for one upstream attempt.
+pub(crate) enum ResolvedAuth {
+    /// API key header value and header name supplied by the provider.
+    ApiKey(HeaderValue),
+    /// OAuth access token.
+    OAuth(SecretString),
+    ChatGpt(qwea_oauth::Access),
+}
+
+impl AccountAuth {
+    pub(crate) fn is_oauth(&self) -> bool {
+        !matches!(self, Self::ApiKey(_))
+    }
+
+    pub(crate) async fn resolve(&self) -> Result<ResolvedAuth, OAuthError> {
+        match self {
+            Self::ApiKey(key) => Ok(ResolvedAuth::ApiKey(key.clone())),
+            Self::OAuthStatic(token) => Ok(ResolvedAuth::OAuth(token.clone())),
+            Self::ChatGpt(c) => Ok(ResolvedAuth::ChatGpt(c.access().await?)),
+            Self::OAuthStored(credential) => {
+                Ok(ResolvedAuth::OAuth(credential.access_token().await?))
+            }
+        }
+    }
+}
+
+/// A pooled account's ledger label and auth method.
 pub(crate) struct AccountEntry {
     pub(crate) label: Arc<str>,
-    pub(crate) key: HeaderValue,
+    pub(crate) auth: AccountAuth,
 }
 
 pub(crate) struct AppState {
@@ -51,6 +90,33 @@ pub(crate) struct AppState {
     pub(crate) has_openai: bool,
     /// Set once the shutdown grace period is over.
     pub(crate) drain: watch::Sender<bool>,
+    /// Billing suffix pinned per conversation session for OAuth accounts.
+    pub(crate) oauth_suffix: std::sync::Mutex<HashMap<u64, String>>,
+}
+
+impl AppState {
+    /// Billing suffix for an OAuth request, pinned per conversation session.
+    pub(crate) fn pinned_oauth_suffix(
+        &self,
+        session: Option<u64>,
+        body: &[u8],
+        version: &str,
+    ) -> String {
+        let compute = || billing_suffix(&first_user_message_text(body), version);
+        let Some(session) = session else {
+            return compute();
+        };
+        let mut pinned = self
+            .oauth_suffix
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(suffix) = pinned.get(&session) {
+            return suffix.clone();
+        }
+        let suffix = compute();
+        pinned.insert(session, suffix.clone());
+        suffix
+    }
 }
 
 /// Shared router state. Cheap to clone.
@@ -71,16 +137,53 @@ impl App {
         prices: PriceTable,
         footprint: FootprintTable,
     ) -> Result<Self, ServeError> {
+        let store = ledger.oauth_store();
         let mut accounts = HashMap::new();
         for a in &cfg.accounts {
-            let mut key = a
-                .provider
-                .auth_value(a.api_key.expose_secret())
-                .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
-            key.set_sensitive(true);
+            let auth = if a.provider == Provider::ChatGpt {
+                AccountAuth::ChatGpt(
+                    OAuthCredential::new(
+                        qwea_oauth::chatgpt::ChatGpt::default(),
+                        a.label.as_str(),
+                        store.clone(),
+                    )
+                    .map_err(|source| ServeError::AccountOAuth {
+                        label: a.label.clone(),
+                        source: Box::new(source),
+                    })?,
+                )
+            } else if a.oauth {
+                let tokens = OAuthCredential::new(
+                    qwea_oauth::Anthropic::default(),
+                    a.label.as_str(),
+                    store.clone(),
+                )
+                .map_err(|source| ServeError::AccountOAuth {
+                    label: a.label.clone(),
+                    source: Box::new(source),
+                })?;
+                AccountAuth::OAuthStored(tokens)
+            } else {
+                let key = a
+                    .api_key
+                    .as_ref()
+                    .ok_or_else(|| ServeError::BadAccountKey(a.label.clone()))?;
+                if a.provider == Provider::Anthropic && is_oauth_token(key.expose_secret()) {
+                    HeaderValue::from_str(key.expose_secret())
+                        .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
+                    AccountAuth::OAuthStatic(key.clone())
+                } else {
+                    let mut value = a
+                        .provider
+                        .auth_value(key.expose_secret())
+                        .map_err(|_| ServeError::BadAccountKey(a.label.clone()))?;
+                    value.set_sensitive(true);
+                    AccountAuth::ApiKey(value)
+                }
+            };
             let entry = AccountEntry {
                 label: a.label.as_str().into(),
-                key,
+                auth,
             };
             accounts.insert(AccountId::new(&a.label), entry);
         }
@@ -96,6 +199,7 @@ impl App {
                     &cfg.upstream.anthropic_base_url,
                     &cfg.upstream.openai_base_url,
                     Duration::from_secs(cfg.server.upstream_timeout_secs),
+                    &cfg.upstream.claude_code_version,
                 )?,
                 keys: ClientKeys::new(&cfg.client_keys),
                 accounts,
@@ -112,6 +216,7 @@ impl App {
                 has_openai: cfg.accounts.iter().any(|a| a.provider == Provider::OpenAi),
                 claude_cli: cfg.claude_cli.as_ref().map(ClaudeCli::new),
                 drain: watch::channel(false).0,
+                oauth_suffix: std::sync::Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -386,5 +491,71 @@ mod test {
         assert!(err.to_string().contains("requires a loopback"), "{err}");
         ledger.close(writer).expect("close");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}
+
+#[cfg(test)]
+mod subscription_test {
+    use super::{App, Arc, FootprintTable, Ledger, PriceTable, Router, RouterConfig, post, router};
+    use qwea_ledger::OAuthTokens;
+    use serde_json::{Value, json};
+    #[tokio::test]
+    async fn subscription_both_wires_and_modes() {
+        let upstream=Router::new().route("/responses",post(|headers:http::HeaderMap,axum::Json(body):axum::Json<Value>|async move{
+            assert_eq!(headers["authorization"],"Bearer bearer");assert_eq!(headers["chatgpt-account-id"],"account");assert!(!headers.contains_key("x-api-key"));
+            assert_eq!(body["model"],"gpt-5");assert_eq!(body["stream"],true);assert_eq!(body["store"],false);
+            r#"data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"hello"}
+
+data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}
+
+"#
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+        let (key, hash) = crate::auth::generate();
+        let cfg:RouterConfig=toml::from_str(&format!("[[client_key]]\nlabel='u'\nsha256='{hash}'\n[[account]]\nlabel='sub'\nprovider='chatgpt'\noauth=true")).expect("config");
+        cfg.validate().expect("valid");
+        let dir = std::env::temp_dir().join(format!("qwea-sub-{}", std::process::id()));
+        let (ledger, writer) = Ledger::open(&dir.join("ledger.db")).expect("db");
+        std::thread::spawn(move || writer.run());
+        let mut tokens = OAuthTokens::new(
+            String::from("bearer").into(),
+            String::from("refresh").into(),
+            jiff::Timestamp::MAX,
+        );
+        tokens.provider = qwea_wire::Provider::ChatGpt;
+        tokens.account_id = Some("account".into());
+        ledger.oauth_store().save("sub", &tokens).expect("save");
+        let mut app = App::new(
+            &cfg,
+            ledger,
+            PriceTable::load(PriceTable::EMBEDDED, None).expect("prices"),
+            FootprintTable::load(FootprintTable::EMBEDDED, None).expect("fp"),
+        )
+        .expect("app");
+        Arc::get_mut(&mut app.s).expect("unique").upstream.codex_url =
+            Some(format!("http://{addr}/responses").parse().expect("url"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, router(app)).await.expect("serve") });
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        for path in ["messages", "chat/completions"] {
+            for stream in [false, true] {
+                let response=client.post(format!("http://{addr}/v1/{path}")).header("x-api-key",&key).json(&json!({"model":"chatgpt/gpt-5","max_tokens":16,"stream":stream,"messages":[{"role":"user","content":"hi"}]})).send().await.expect("send");
+                let body = response.text().await.expect("response");
+                assert!(
+                    body.contains("hello") && body.contains("chatgpt/gpt-5"),
+                    "{body}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

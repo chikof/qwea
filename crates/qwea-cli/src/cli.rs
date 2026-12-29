@@ -77,6 +77,28 @@ pub(crate) enum AccountAction {
         #[arg(long, default_value = "anthropic", value_name = "anthropic|openai")]
         provider: Provider,
     },
+    /// Log in with subscription OAuth and store the credential for an account.
+    Login {
+        /// Unique account label.
+        label: String,
+        /// Subscription provider.
+        #[arg(long, default_value = "anthropic", value_name = "anthropic|chatgpt")]
+        provider: Provider,
+        /// Also request the `org:create_api_key` scope.
+        #[arg(long)]
+        org: bool,
+        /// Listen for a loopback callback (default for ChatGPT).
+        #[arg(long, conflicts_with = "manual")]
+        local: bool,
+        /// Paste the full redirect URL (Claude also accepts `code#state`).
+        #[arg(long, conflicts_with = "local")]
+        manual: bool,
+    },
+    /// Add an Anthropic OAuth token read from stdin as a static account credential.
+    Import {
+        /// Unique account label.
+        label: String,
+    },
     /// List labels with provider and the last 4 characters of each key.
     List,
     /// Remove an account.
@@ -163,6 +185,9 @@ pub(crate) struct AgentArgs {
     /// Model name, or a name from `agent.toml` (default: `claude-sonnet-5-5`).
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Use this stored OAuth account directly, without the router.
+    #[arg(long,conflicts_with_all=["url","claude_code"])]
+    pub(crate) account: Option<String>,
     /// Context window of the model in tokens (default: what the server reports, else from the
     /// model name).
     #[arg(long, value_parser = clap::value_parser!(u64).range(4096..=100_000_000))]

@@ -27,6 +27,7 @@ impl Env {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qwea"))
             .args(args)
             .env("QWEA_CONFIG", &self.config)
+            .env("XDG_DATA_HOME", self.dir.join("data"))
             .env_remove("QWEA_ADMIN_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -114,6 +115,94 @@ fn account_add_reads_key_from_stdin_and_lists_only_its_tail() {
     );
     assert!(e.run(&["account", "remove", "work-1"], "").status.success());
     assert_eq!(text(&e.run(&["account", "list"], "").stdout), "");
+}
+
+#[test]
+fn account_import_hides_static_oauth_and_rejects_api_keys() {
+    let e = Env::new("oauth-import");
+    let args = ["account", "import", "work"];
+    let bad = e.run(&args, "sk-ant-api03-not-oauth\n");
+    assert!(!bad.status.success());
+    assert!(!e.config.exists());
+    let token = "sk-ant-oat01-test-secret";
+    let out = e.run(&args, token);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains(token));
+    assert!(!text(&out.stdout).contains(token));
+    let list = e.run(&["account", "list"], "");
+    assert_eq!(text(&list.stdout).trim(), "work\tanthropic\toauth");
+    assert!(!e.run(&args, token).status.success());
+    assert!(e.run(&["account", "remove", "work"], "").status.success());
+    assert!(!std::fs::read_to_string(&e.config).unwrap().contains(token));
+}
+
+#[test]
+fn account_login_rejects_wrong_state_before_exchange() {
+    let e = Env::new("oauth-login");
+    let out = e.run(
+        &["account", "login", "work", "--org", "--manual"],
+        "code#wrong\n",
+    );
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("OAuth callback state does not match"));
+    let url = reqwest::Url::parse(text(&out.stdout).trim()).unwrap();
+    assert_eq!(url.host_str(), Some("claude.com"));
+    assert_eq!(url.path(), "/oauth/authorize");
+    assert!(
+        url.query_pairs()
+            .any(|(k, v)| k == "scope" && v.contains("org:create_api_key"))
+    );
+    assert!(!e.config.exists());
+}
+
+#[test]
+fn agent_uses_ambient_tokens_only_for_direct_anthropic() {
+    let e = Env::new("oauth-agent");
+    let agent = |args: &[&str], anthropic: &str, claude: &str| {
+        Command::new(env!("CARGO_BIN_EXE_qwea"))
+            .args([
+                "agent",
+                "--model",
+                "claude-sonnet-5",
+                "--no-sandbox",
+                "--no-instructions",
+            ])
+            .args(args)
+            .current_dir(&e.dir)
+            .env("QWEA_CONFIG", &e.config)
+            .env("XDG_CONFIG_HOME", &e.dir)
+            .env("XDG_DATA_HOME", &e.dir)
+            .env_remove("QWEA_KEY")
+            .env("ANTHROPIC_OAUTH_TOKEN", anthropic)
+            .env("CLAUDE_CODE_OAUTH_TOKEN", claude)
+            .output()
+            .unwrap()
+    };
+    // EOF without a prompt exercises connection selection without sending an API request.
+    let direct = ["--url", "https://api.anthropic.com"];
+    let invalid = "invalid\nheader";
+    for out in [
+        agent(&direct, "first", invalid),
+        agent(&direct, " ", "second"),
+        agent(&["--url", "http://localhost:8080"], invalid, invalid),
+        agent(&["--url", direct[1], "--key", "explicit"], invalid, invalid),
+    ] {
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    for url in [
+        None,
+        Some("https://api.anthropic.com.example"),
+        Some("http://api.anthropic.com"),
+    ] {
+        let args = url.map(|url| ["--url", url]);
+        let out = agent(args.as_ref().map_or(&[], |a| &a[..]), "first", "second");
+        assert!(!out.status.success());
+        assert!(
+            text(&out.stderr).contains("no client key"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
 }
 
 #[test]

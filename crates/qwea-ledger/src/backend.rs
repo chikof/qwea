@@ -7,6 +7,8 @@ pub enum Backend {
     Api,
     /// A pooled OpenAI API-key account. Its cost is real spend (`cost_usd`).
     OpenAi,
+    /// Native ChatGPT subscription, never metered API-key spend.
+    ChatGpt,
     /// The local `claude` binary on the operator's subscription. Its cost is list-price value
     /// (`value_usd`), never spend.
     ClaudeCli,
@@ -19,6 +21,7 @@ impl Backend {
         match self {
             Self::Api => "api",
             Self::OpenAi => "openai",
+            Self::ChatGpt => "chatgpt",
             Self::ClaudeCli => "claude-cli",
         }
     }

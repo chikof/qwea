@@ -1,13 +1,17 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::InvalidHeaderValue;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use jiff::{Span, Timestamp, tz::TimeZone};
+use qwea_oauth::anthropic::{merge_beta_header, oauth_headers};
 use qwea_pool::Outcome;
 use qwea_wire::{
     ErrorBody, OpenAiErrorBody, Provider, RateLimitSnapshot, openai_retry_after, retry_after,
 };
+use secrecy::ExposeSecret as _;
 
+use crate::app::ResolvedAuth;
 use crate::serve_error::ServeError;
 
 /// Probe interval for the 400 "reached your specified" spend message, which states a resume time
@@ -20,6 +24,50 @@ pub(crate) struct Upstream {
     client: reqwest::Client,
     anthropic_base: String,
     openai_base: String,
+    claude_code_version: String,
+    #[cfg(test)]
+    pub(crate) codex_url: Option<reqwest::Url>,
+}
+
+/// Failure while building or sending an upstream request.
+pub(crate) enum SendError {
+    Auth,
+    /// The request could not be sent.
+    Http(reqwest::Error),
+    /// A generated header value was not valid.
+    Header(InvalidHeaderValue),
+}
+
+impl From<reqwest::Error> for SendError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e)
+    }
+}
+
+impl From<InvalidHeaderValue> for SendError {
+    fn from(e: InvalidHeaderValue) -> Self {
+        Self::Header(e)
+    }
+}
+
+impl SendError {
+    pub(crate) fn is_connect(&self) -> bool {
+        matches!(self, Self::Http(e) if e.is_connect())
+    }
+
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::Http(e) if e.is_timeout())
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => write!(f, "{e}"),
+            Self::Auth => f.write_str("invalid subscription authentication"),
+            Self::Header(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 fn checked_base(key: &'static str, base: &str) -> Result<String, ServeError> {
@@ -36,6 +84,7 @@ impl Upstream {
         anthropic_base: &str,
         openai_base: &str,
         read_timeout: Duration,
+        claude_code_version: &str,
     ) -> Result<Self, ServeError> {
         let anthropic_base = checked_base("upstream.anthropic_base_url", anthropic_base)?;
         let openai_base = checked_base("upstream.openai_base_url", openai_base)?;
@@ -50,49 +99,95 @@ impl Upstream {
             client,
             anthropic_base,
             openai_base,
+            claude_code_version: claude_code_version.to_owned(),
+            #[cfg(test)]
+            codex_url: None,
         })
     }
 
-    /// Send to `provider` with the account's ready-made auth header value (see
-    /// [`Provider::auth_value`]). Only `content-type` and `accept` are copied from the client's
-    /// headers, plus `anthropic-version` and `anthropic-beta` for Anthropic; every other inbound
-    /// header (client credentials, cookies, host, forwarded-for) is dropped.
+    /// Configured Claude Code version for OAuth headers and request shaping.
+    pub(crate) fn claude_code_version(&self) -> &str {
+        &self.claude_code_version
+    }
+
+    /// Send to `provider` with the resolved account auth. API-key requests copy only
+    /// `content-type` and `accept` from the client's headers, plus `anthropic-version` and
+    /// `anthropic-beta` for Anthropic. OAuth requests use the Claude Code header set instead;
+    /// every other inbound header (client credentials, cookies, host, forwarded-for) is dropped.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send(
         &self,
         provider: Provider,
         method: Method,
         path: &str,
-        account_auth: &HeaderValue,
+        auth: &ResolvedAuth,
         inbound: &HeaderMap,
         body: Bytes,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let mut h = HeaderMap::new();
-        let base = match provider {
-            Provider::Anthropic => {
-                let version = inbound
-                    .get("anthropic-version")
-                    .cloned()
-                    .unwrap_or_else(|| HeaderValue::from_static("2023-06-01"));
-                h.insert("anthropic-version", version);
-                for v in inbound.get_all("anthropic-beta") {
-                    h.append("anthropic-beta", v.clone());
+        stream: bool,
+    ) -> Result<reqwest::Response, SendError> {
+        let (base, h) = match auth {
+            ResolvedAuth::ChatGpt(access) => {
+                let req = qwea_oauth::chatgpt::request(&self.client, access, body)
+                    .map_err(|_| SendError::Auth)?;
+                #[cfg(test)]
+                let req = {
+                    let mut r = req;
+                    if let Some(url) = &self.codex_url {
+                        *r.url_mut() = url.clone();
+                    }
+                    r
+                };
+                return Ok(self.client.execute(req).await?);
+            }
+            ResolvedAuth::ApiKey(account_auth) => {
+                let mut h = HeaderMap::new();
+                let base = match provider {
+                    Provider::Anthropic => {
+                        let version = inbound
+                            .get("anthropic-version")
+                            .cloned()
+                            .unwrap_or_else(|| HeaderValue::from_static("2023-06-01"));
+                        h.insert("anthropic-version", version);
+                        for v in inbound.get_all("anthropic-beta") {
+                            h.append("anthropic-beta", v.clone());
+                        }
+                        &self.anthropic_base
+                    }
+                    Provider::OpenAi => &self.openai_base,
+                    Provider::ChatGpt => return Err(SendError::Auth),
+                };
+                for name in [header::CONTENT_TYPE, header::ACCEPT] {
+                    if let Some(v) = inbound.get(&name) {
+                        h.insert(name, v.clone());
+                    }
                 }
-                &self.anthropic_base
+                if method == Method::POST && !h.contains_key(header::CONTENT_TYPE) {
+                    h.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                }
+                h.insert(provider.auth_header(), account_auth.clone());
+                (base, h)
             }
-            Provider::OpenAi => &self.openai_base,
+            ResolvedAuth::OAuth(token) => {
+                let mut h =
+                    oauth_headers(token.expose_secret(), stream, &self.claude_code_version)?;
+                if inbound.contains_key("anthropic-beta") {
+                    let merged = merge_beta_header(inbound);
+                    h.insert("anthropic-beta", HeaderValue::from_str(&merged)?);
+                }
+                if let Some(v) = inbound.get(header::CONTENT_TYPE) {
+                    h.insert(header::CONTENT_TYPE, v.clone());
+                } else if method == Method::POST {
+                    h.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                }
+                (&self.anthropic_base, h)
+            }
         };
-        for name in [header::CONTENT_TYPE, header::ACCEPT] {
-            if let Some(v) = inbound.get(&name) {
-                h.insert(name, v.clone());
-            }
-        }
-        if method == Method::POST && !h.contains_key(header::CONTENT_TYPE) {
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-        }
-        h.insert(provider.auth_header(), account_auth.clone());
         let mut req = self
             .client
             .request(method.clone(), format!("{base}{path}"))
@@ -100,7 +195,7 @@ impl Upstream {
         if method == Method::POST {
             req = req.body(body);
         }
-        req.send().await
+        Ok(req.send().await?)
     }
 }
 
@@ -128,7 +223,8 @@ pub(crate) fn classify(
 ) -> Outcome {
     match provider {
         Provider::Anthropic => classify_anthropic(status, headers, body, now_wall),
-        Provider::OpenAi => classify_openai(status, headers, body, now_wall),
+        Provider::ChatGpt if status == StatusCode::FORBIDDEN => Outcome::Invalid,
+        Provider::OpenAi | Provider::ChatGpt => classify_openai(status, headers, body, now_wall),
     }
 }
 
