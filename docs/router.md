@@ -220,8 +220,6 @@ Inbound authentication is still restricted to the router's own client keys (`x-a
 
 `POST /claude-cli/v1/messages` serves a text-only Messages API through the operator's locally logged-in, **unmodified** `claude` binary (Claude Code), so a Free, Pro or Max subscription can be used for the operator's own requests.
 
-**Why this is compliant.** Anthropic's [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) terms allow "an end user signing in [an] unmodified Claude Code binary [with their] own Claude subscription", and forbid third parties collecting, storing or routing plan credentials. The `claude-cli` backend never reads `~/.claude`, never sees, stores or forwards the `claude` process's OAuth token, and never sends it anywhere: the `claude` process signs in by itself. Inbound OAuth tokens are still rejected with `401`.
-
 **Setup.**
 
 ```sh

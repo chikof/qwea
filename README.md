@@ -68,12 +68,6 @@ qwea agent --tui                 # full-screen UI, code mode
 
 Approvals only cover changes and web requests. The read tools never ask and can read any file your user can, so read [the guide](docs/agent.md) before you point the agent at a machine with secrets.
 
-## Accounts and terms
-
-The router pools **API keys only**, your own or your organization's. It never stores Claude subscription (OAuth) credentials, and it rejects any inbound credential that is not one of its own client keys. Anthropic's [terms](https://code.claude.com/docs/en/legal-and-compliance) forbid third parties from routing Free, Pro or Max credentials.
-
-To use your own subscription, the optional [`claude-cli` backend](docs/router.md#claude-cli-backend) and `qwea agent --claude-code` run your unmodified `claude` binary with its own login. You are responsible for using them within your terms.
-
 ## Development
 
 ```sh
