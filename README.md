@@ -69,12 +69,6 @@ qwea agent --tui                 # full-screen UI, code mode
 
 Approvals only cover changes and web requests. The read tools never ask and can read any file your user can, so read [the guide](docs/agent.md) before you point the agent at a machine with secrets.
 
-## Accounts and terms
-
-The router pools API keys and [Anthropic and ChatGPT OAuth accounts](docs/router.md#accounts-and-oauth). `qwea account login <label>` stores a refreshable credential in `ledger.db`. `qwea account import <label>` reads a static `sk-ant-oat...` token from stdin and stores it in `router.toml`. Clients still need a qwea client key: the router rejects inbound OAuth tokens.
-
-For direct Anthropic requests, `qwea agent --url https://api.anthropic.com` can use `ANTHROPIC_OAUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`. The separate [`claude-cli` backend](docs/router.md#claude-cli-backend) and `qwea agent --claude-code` run your unmodified `claude` binary with its own login. Use only credentials you are authorized to use under [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance).
-
 ## Development
 
 ```sh
