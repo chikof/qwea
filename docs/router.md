@@ -23,7 +23,7 @@ qwea usage --since 24h --group-by model
 | --- | --- |
 | `qwea router serve [--config PATH] [--json-logs]` | Run the router. |
 | `qwea account add <label> [--provider anthropic\|openai]` | Add an API-key account (key on stdin); provider defaults to `anthropic`. |
-| `qwea account login <label> [--org] [--local]` | Log in with Anthropic OAuth (PKCE) and store the credential for the account; `--local` listens on `http://localhost:53692/callback`, otherwise the callback (`code#state` or redirect URL) is pasted on stdin. `--org` also requests `org:create_api_key`. |
+| `qwea account login <label> [--org] [--manual \| --local]` | Open the printed authorization URL. Paste `code#state`, a redirect URL with state, or a raw code on stdin (default). `--local` listens on `http://localhost:53692/callback` instead. `--org` also requests `org:create_api_key`. |
 | `qwea account import <label>` | Add a static Anthropic OAuth token (`sk-ant-oat...`) read from stdin. |
 | `qwea account list` | List accounts: label, provider and masked key or `oauth`, tab-separated. |
 | `qwea account remove <label>` | Remove an account and any stored OAuth credential for it. |
@@ -212,7 +212,9 @@ Rules:
 
 ## Accounts and OAuth
 
-The router pools Anthropic API keys and Anthropic OAuth credentials (`qwea account login` / `qwea account import`). OAuth credentials are stored per account label in `<data dir>/qwea/ledger.db` (`oauth_credentials`); access and refresh tokens are kept as secrets, refreshed five minutes before expiry under a per-account lock, and a rotated token pair is written atomically before use. The same upstream request shaping as Claude Code is applied to OAuth accounts: `Authorization: Bearer` instead of `x-api-key`, `anthropic-version: 2023-06-01`, `Accept` SSE or JSON, `User-Agent: claude-cli/<claude_code_version> (external, cli)`, `x-app: cli`, merged `anthropic-beta` flags, the two Claude Code system blocks (including the per-session billing header), and `mcp_`-prefixed outbound tool names mapped back on responses.
+`qwea account login` stores the access token, refresh token and expiry by label in `<data dir>/qwea/ledger.db`. On a request within five minutes of expiry, the router refreshes under a per-account lock and saves the rotated pair atomically before use. `qwea account import` instead stores a static token in `router.toml`; replace it manually when it expires. Neither file is encrypted. Protect both files and their backups.
+
+Only OAuth accounts send `Authorization: Bearer` instead of `x-api-key` to Anthropic. The router sends `anthropic-version: 2023-06-01`, an SSE or JSON `Accept` header, `User-Agent: claude-cli/<claude_code_version> (external, cli)`, `x-app: cli` and merged `anthropic-beta` flags. It prepends the per-session billing header and Claude Code identity to Messages and token-count requests. Tool names gain `mcp_` on the way out and lose it on the way back, including when the router translates Chat Completions. Native JSON responses over 8 MiB pass through without rewriting.
 
 Inbound authentication is still restricted to the router's own client keys (`x-api-key`, else `Authorization: Bearer`). Anything else, including Anthropic API keys (`sk-ant-api...`) and OAuth tokens (`sk-ant-oat...`), gets `401` `authentication_error`. A Claude Code session logged in with OAuth therefore cannot leak its token into the router as a client key. Pool only API keys and OAuth credentials that are your own or your organization's; the router does not resell access. Subscription users can also use the separate `claude-cli` backend below, which spawns the unmodified `claude` binary with its own login.
 

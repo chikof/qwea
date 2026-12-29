@@ -70,9 +70,9 @@ Approvals only cover changes and web requests. The read tools never ask and can 
 
 ## Accounts and terms
 
-The router pools **API keys only**, your own or your organization's. It never stores Claude subscription (OAuth) credentials, and it rejects any inbound credential that is not one of its own client keys. Anthropic's [terms](https://code.claude.com/docs/en/legal-and-compliance) forbid third parties from routing Free, Pro or Max credentials.
+The router pools API keys and [Anthropic OAuth accounts](docs/router.md#accounts-and-oauth). `qwea account login <label>` stores a refreshable credential in `ledger.db`. `qwea account import <label>` reads a static `sk-ant-oat...` token from stdin and stores it in `router.toml`. Clients still need a qwea client key: the router rejects inbound OAuth tokens.
 
-To use your own subscription, the optional [`claude-cli` backend](docs/router.md#claude-cli-backend) and `qwea agent --claude-code` run your unmodified `claude` binary with its own login. You are responsible for using them within your terms.
+For direct Anthropic requests, `qwea agent --url https://api.anthropic.com` can use `ANTHROPIC_OAUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`. The separate [`claude-cli` backend](docs/router.md#claude-cli-backend) and `qwea agent --claude-code` run your unmodified `claude` binary with its own login. Use only credentials you are authorized to use under [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance).
 
 ## Development
 

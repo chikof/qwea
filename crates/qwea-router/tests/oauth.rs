@@ -47,10 +47,17 @@ async fn upstream(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: Bytes
         headers: headers.clone(),
         body: body.to_vec(),
     });
-    let stream = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["stream"].as_bool())
-        .unwrap_or(false);
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    if request["model"] == "claude-large" {
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"text":"{}"}}"#,
+                "z".repeat(8 * 1024 * 1024)
+            )))
+            .unwrap();
+    }
+    let stream = request["stream"].as_bool().unwrap_or(false);
     let (body, content_type) = if stream {
         (SSE, "text/event-stream")
     } else {
@@ -82,6 +89,7 @@ async fn start(account: &str) -> Harness {
     let fake = Arc::new(Fake::default());
     let upstream = Router::new()
         .route("/v1/messages", post(upstream))
+        .route("/v1/messages/count_tokens", post(upstream))
         .with_state(fake.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_addr = l.local_addr().unwrap();
@@ -178,6 +186,115 @@ async fn static_oauth_shapes_headers_and_body_and_strips_stream_tool_names() {
     assert_eq!(v["messages"][1]["content"][0]["name"], "mcp_read");
     assert!(!text.contains("mcp_read"), "{text}");
     assert!(text.contains("\"name\":\"read\""), "{text}");
+}
+
+#[tokio::test]
+async fn count_tokens_and_messages_share_the_session_billing_suffix() {
+    let h = start("[[account]]\nlabel = \"oa\"\napi_key = \"sk-ant-oat01-static\"\n").await;
+    // The session key includes the first message; the billing sample uses the first user turn.
+    for (path, text) in [
+        ("messages", "abcde"),
+        ("messages/count_tokens", "different"),
+    ] {
+        let body = serde_json::json!({
+            "model":"claude-sonnet-5",
+            "max_tokens":16,
+            "messages":[{"role":"assistant","content":"welcome"},{"role":"user","content":text}]
+        });
+        let r = h
+            .http
+            .post(format!("{}/v1/{path}", h.base))
+            .header("x-api-key", &h.user_key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.bytes().await.unwrap();
+    }
+    let expected = qwea_wire::billing_header_text("9.9.9", &billing_suffix("abcde", "9.9.9"));
+    let seen = h.fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for request in &*seen {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["system"][0]["text"], expected);
+        assert_eq!(request.headers["accept"], "application/json");
+    }
+}
+
+#[tokio::test]
+async fn chat_tools_round_trip_through_oauth_json_and_sse() {
+    let h = start("[[account]]\nlabel = \"oa\"\napi_key = \"sk-ant-oat01-static\"\n").await;
+    for stream in [false, true] {
+        let r = h.http.post(format!("{}/v1/chat/completions", h.base))
+            .header("x-api-key", &h.user_key)
+            .json(&serde_json::json!({
+                "model":"claude-sonnet-5", "stream":stream, "max_tokens":16,
+                "messages":[{"role":"user","content":"read a file"}],
+                "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+                "tool_choice":{"type":"function","function":{"name":"read"}}
+            })).send().await.unwrap();
+        let status = r.status();
+        let text = r.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("mcp_read"), "{text}");
+        let name = if stream {
+            assert!(text.contains("data: [DONE]"), "{text}");
+            text.lines()
+                .filter_map(|line| {
+                    let chunk: serde_json::Value =
+                        serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+                    chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .next()
+                .unwrap()
+        } else {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            value["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(name, "read");
+        let seen = h.fake.seen.lock().unwrap();
+        let sent = seen.last().unwrap();
+        assert_eq!(
+            sent.headers["accept"],
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            }
+        );
+        let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(body["tools"][0]["name"], "mcp_read");
+        assert_eq!(body["tool_choice"]["name"], "mcp_read");
+        assert_eq!(body["system"][1]["text"], CLAUDE_CODE_SYSTEM_PROMPT);
+    }
+}
+
+#[tokio::test]
+async fn oversized_native_oauth_json_preserves_buffered_prefix_and_tail() {
+    let h = start("[[account]]\nlabel = \"oa\"\napi_key = \"sk-ant-oat01-static\"\n").await;
+    let r = h
+        .http
+        .post(format!("{}/v1/messages", h.base))
+        .header("x-api-key", &h.user_key)
+        .body(request(false).replace("claude-sonnet-5", "claude-large"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = r.bytes().await.unwrap();
+    let text = body
+        .strip_prefix(b"{\"text\":\"")
+        .unwrap()
+        .strip_suffix(b"\"}")
+        .unwrap();
+    assert_eq!(text.len(), 8 * 1024 * 1024);
+    assert!(text.iter().all(|&b| b == b'z'));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -58,6 +58,25 @@ fn is_local(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u))
 }
 
+fn direct_client(url: &str, key: Option<&str>) -> Result<Client, CliError> {
+    if let Some(key) = key {
+        return Ok(Client::new(url, key)?);
+    }
+    if is_local(url) {
+        // A server on this machine often wants no key, but the header needs a value.
+        return Ok(Client::new(url, "local")?);
+    }
+    // An arbitrary compatible server (including a remote router) must not get ambient credentials.
+    if url
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("https://api.anthropic.com")
+        && let Some(token) = qwea_ledger::env_oauth_token()
+    {
+        return Ok(Client::oauth(url, token.expose_secret())?);
+    }
+    Err(CliError::NoClientKey)
+}
+
 impl Settings {
     /// Read the file at `path`; without one everything is at its default.
     pub(crate) fn load(path: &Path) -> Result<Self, CliError> {
@@ -260,8 +279,7 @@ impl Models {
     pub(crate) async fn connect(&self, target: &Target) -> Result<Connection, CliError> {
         let model = target.model.as_str();
         let mut warnings = Vec::new();
-        let mut oauth_env = false;
-        let (base, key) = match &target.source {
+        let (base, mut client) = match &target.source {
             Source::ClaudeCode => {
                 return Ok(Connection {
                     provider: Provider::claude_code(self.claude.clone()),
@@ -272,45 +290,28 @@ impl Models {
             Source::Url {
                 url,
                 key_file: Some(file),
-            } => (url.clone(), Some(read_key(file)?)),
+            } => (url.clone(), Client::new(url, &read_key(file)?)?),
             Source::Url {
                 url,
                 key_file: None,
-            } => {
-                if let Some(key) = self.key.clone() {
-                    (url.clone(), Some(key))
-                } else if let Some(token) = qwea_ledger::env_oauth_token() {
-                    oauth_env = true;
-                    (url.clone(), Some(token.expose_secret().to_owned()))
-                } else if is_local(url) {
-                    // A server on this machine often wants no key, but the header needs a value.
-                    (url.clone(), Some("local".to_owned()))
-                } else {
-                    (url.clone(), None)
-                }
-            }
+            } => (url.clone(), direct_client(url, self.key.as_deref())?),
             Source::Router => {
                 // Before the file is read: without a key it does not matter.
-                let key = self.key.clone().ok_or(CliError::NoClientKey)?;
+                let key = self.key.as_deref().ok_or(CliError::NoClientKey)?;
                 let base = if let Some(url) = &self.url {
                     url.clone()
                 } else {
                     default_base(&RouterConfig::load_for_edit(&self.router)?.server.listen)
                 };
-                (base, Some(key))
+                let client = Client::new(&base, key)?;
+                (base, client)
             }
         };
-        let key = key.ok_or(CliError::NoClientKey)?;
         if key_on_argv() {
             warnings.push(
                 "warning: --key is visible in `ps` and shell history; set QWEA_KEY instead".into(),
             );
         }
-        let mut client = if oauth_env {
-            Client::oauth(&base, &key)?
-        } else {
-            Client::new(&base, &key)?
-        };
         let plain = reqwest::Url::parse(&base).is_ok_and(|u| u.scheme() == "http");
         if plain && !is_local(&base) {
             warnings.push(

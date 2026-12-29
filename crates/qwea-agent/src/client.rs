@@ -493,9 +493,14 @@ data: {\"type\":\"message_stop\"}\n\n";
             .turn(body("different message text").into(), &Sink::Null)
             .await
             .expect("second turn");
+        client
+            .fork()
+            .turn(body("different message text").into(), &Sink::Null)
+            .await
+            .expect("forked turn");
 
         let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         let (headers, value) = &seen[0];
         assert_eq!(headers["authorization"], "Bearer sk-ant-oat01-secret");
         assert!(headers.get("x-api-key").is_none());
@@ -527,5 +532,11 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(system[2]["text"], "be nice");
         assert_eq!(value["tools"][0]["name"], "mcp_read");
         assert_eq!(seen[1].1["system"][0]["text"], system[0]["text"]);
+        let version = qwea_wire::DEFAULT_CLAUDE_CODE_VERSION;
+        let fork_suffix = billing_suffix("different message text", version);
+        assert_eq!(
+            seen[2].1["system"][0]["text"],
+            qwea_wire::billing_header_text(version, &fork_suffix)
+        );
     }
 }

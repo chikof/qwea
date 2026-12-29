@@ -54,7 +54,17 @@ fn mask(key: &str) -> String {
 }
 
 pub(crate) fn add(config: &Path, label: &str, provider: Provider) -> Result<(), CliError> {
-    let api_key = read_key(label)?;
+    add_key(config, label, provider, read_key(label)?)?;
+    eprintln!("added account `{label}` (restart the router to pick it up)");
+    Ok(())
+}
+
+fn add_key(
+    config: &Path,
+    label: &str,
+    provider: Provider,
+    api_key: SecretString,
+) -> Result<(), CliError> {
     edit_config(config, |cfg| {
         if cfg.accounts.iter().any(|a| a.label == label) {
             return Err(CliError::Duplicate {
@@ -70,9 +80,7 @@ pub(crate) fn add(config: &Path, label: &str, provider: Provider) -> Result<(), 
             oauth: false,
         });
         Ok(())
-    })?;
-    eprintln!("added account `{label}` (restart the router to pick it up)");
-    Ok(())
+    })
 }
 
 /// Add a static OAuth token read from stdin (validated to start with `sk-ant-oat`).
@@ -81,22 +89,7 @@ pub(crate) fn import(config: &Path, label: &str) -> Result<(), CliError> {
     if !is_oauth_token(token.expose_secret()) {
         return Err(CliError::NotOAuthToken);
     }
-    edit_config(config, |cfg| {
-        if cfg.accounts.iter().any(|a| a.label == label) {
-            return Err(CliError::Duplicate {
-                kind: "account",
-                label: label.to_owned(),
-                path: config.to_owned(),
-            });
-        }
-        cfg.accounts.push(AccountConfig {
-            label: label.to_owned(),
-            provider: Provider::Anthropic,
-            api_key: Some(token),
-            oauth: false,
-        });
-        Ok(())
-    })?;
+    add_key(config, label, Provider::Anthropic, token)?;
     eprintln!("imported OAuth token for account `{label}` (restart the router to pick it up)");
     Ok(())
 }
@@ -127,7 +120,7 @@ fn read_callback() -> Result<String, CliError> {
     Ok(input)
 }
 
-/// Accept one localhost callback request and return its full URL when the state matches.
+/// Accept one localhost callback request and return its authorization code when the state matches.
 async fn wait_callback(
     listener: &tokio::net::TcpListener,
     expected_state: &str,
@@ -149,21 +142,22 @@ async fn wait_callback(
         }
     }
     let text = String::from_utf8_lossy(&request);
-    let target = text
+    let outcome = text
         .lines()
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
-    let full = if target.starts_with("http://") || target.starts_with("https://") {
-        target.to_owned()
-    } else {
-        format!("http://localhost{target}")
-    };
-    let outcome = parse_callback(&full, expected_state);
+        .and_then(|line| line.strip_prefix("GET /callback?"))
+        .and_then(|rest| rest.split_once(' '))
+        .ok_or(OAuthError::MissingCode)
+        .and_then(|(query, _)| {
+            parse_callback(
+                &format!("{OAUTH_LOCAL_REDIRECT_URI}?{query}"),
+                expected_state,
+            )
+        });
     let (status, body) = match &outcome {
         Ok(_) => (
             "200 OK",
-            "qwea: login complete; you can close this window.\n",
+            "qwea: callback received; check the terminal for the login result.\n",
         ),
         Err(_) => (
             "400 Bad Request",
@@ -176,10 +170,7 @@ async fn wait_callback(
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
-    match outcome {
-        Ok(_) => Ok(full),
-        Err(e) => Err(CliError::OAuth(e)),
-    }
+    outcome.map_err(CliError::OAuth)
 }
 
 /// Ensure the account is configured as an OAuth account and store the refreshed token pair.
@@ -231,7 +222,7 @@ pub(crate) async fn login(
         None
     };
     println!("{}", login.authorize_url());
-    let callback = if let Some(listener) = listener {
+    let code = if let Some(listener) = listener {
         eprintln!("waiting for callback on {OAUTH_LOCAL_REDIRECT_URI}");
         wait_callback(&listener, login.state()).await?
     } else {
@@ -240,9 +231,8 @@ pub(crate) async fn login(
         } else {
             eprintln!("open the URL above and pipe the callback from stdin");
         }
-        read_callback()?
+        parse_callback(&read_callback()?, login.state())?
     };
-    let code = parse_callback(&callback, login.state())?;
     let tokens = login.exchange_code(&code).await?;
     save_login(config, label, &tokens)?;
     eprintln!("logged in account `{label}` (restart the router to pick it up)");
@@ -251,7 +241,11 @@ pub(crate) async fn login(
 
 pub(crate) fn list(config: &Path) -> Result<(), CliError> {
     for a in &RouterConfig::load_for_edit(config)?.accounts {
-        let shown = if a.oauth {
+        let shown = if a.oauth
+            || a.api_key
+                .as_ref()
+                .is_some_and(|k| is_oauth_token(k.expose_secret()))
+        {
             "oauth".to_owned()
         } else {
             a.api_key
@@ -264,22 +258,21 @@ pub(crate) fn list(config: &Path) -> Result<(), CliError> {
 }
 
 pub(crate) fn remove(config: &Path, label: &str) -> Result<(), CliError> {
-    edit_config(config, |cfg| {
-        let before = cfg.accounts.len();
-        cfg.accounts.retain(|a| a.label != label);
-        if cfg.accounts.len() == before {
+    let stored = edit_config(config, |cfg| {
+        let Some(index) = cfg.accounts.iter().position(|a| a.label == label) else {
             return Err(CliError::NotFound {
                 kind: "account",
                 label: label.to_owned(),
                 path: config.to_owned(),
             });
-        }
-        Ok(())
+        };
+        Ok(cfg.accounts.remove(index).oauth)
     })?;
-    let db = RouterConfig::data_dir().join("ledger.db");
-    if db.exists() {
-        let store = OAuthStore::open(&db)?;
-        store.delete(label)?;
+    if stored {
+        let db = RouterConfig::data_dir().join("ledger.db");
+        if db.exists() {
+            OAuthStore::open(&db)?.delete(label)?;
+        }
     }
     eprintln!("removed account `{label}` (restart the router to apply)");
     Ok(())
@@ -288,6 +281,48 @@ pub(crate) fn remove(config: &Path, label: &str) -> Result<(), CliError> {
 #[cfg(test)]
 mod test {
     use super::mask;
+
+    #[tokio::test]
+    async fn local_callback_requires_the_registered_path_and_state() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for (target, valid) in [
+            ("/callback?code=a%2Fb&state=expected", true),
+            ("/callback?code=a", false),
+            ("/other?code=a&state=expected", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let browser = async {
+                let mut socket =
+                    tokio::net::TcpStream::connect(listener.local_addr().expect("address"))
+                        .await
+                        .expect("connect");
+                socket
+                    .write_all(
+                        format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .expect("GET");
+                let mut response = String::new();
+                socket
+                    .read_to_string(&mut response)
+                    .await
+                    .expect("response");
+                response
+            };
+            let (code, response) =
+                tokio::join!(super::wait_callback(&listener, "expected"), browser);
+            if valid {
+                assert_eq!(code.expect("code"), "a/b");
+                assert!(response.starts_with("HTTP/1.1 200"));
+            } else {
+                assert!(code.is_err());
+                assert!(response.starts_with("HTTP/1.1 400"));
+            }
+        }
+    }
 
     #[test]
     fn masks_short_keys_fully() {

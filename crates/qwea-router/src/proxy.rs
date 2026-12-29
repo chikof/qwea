@@ -217,10 +217,7 @@ async fn dispatch(
             Ok(auth) => auth,
             Err(e) => {
                 tracing::error!(account = %label, error = %e, "upstream OAuth credential failed");
-                let permanent = matches!(
-                    &e,
-                    OAuthError::Status { status, .. } if matches!(*status, 400..=403)
-                );
+                let permanent = matches!(&e, OAuthError::Status { status: 400..=403 });
                 let outcome = if permanent {
                     Outcome::Invalid
                 } else {
@@ -828,8 +825,10 @@ async fn forward_simple(
             "request body too large",
         );
     };
-    let model = RequestProbe::parse(&bytes)
-        .map_or_else(|_| ModelKey::new(NO_MODEL), |p| ModelKey::new(&p.model));
+    let (model, session) = RequestProbe::parse(&bytes).map_or_else(
+        |_| (ModelKey::new(NO_MODEL), None),
+        |p| (ModelKey::new(&p.model), Some(p.session_key())),
+    );
     match dispatch(
         &app,
         Wire::Messages,
@@ -841,7 +840,7 @@ async fn forward_simple(
         Provider::Anthropic,
         None,
         &model,
-        None,
+        session,
         false,
         method == Method::POST,
         None,

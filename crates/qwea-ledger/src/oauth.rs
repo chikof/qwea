@@ -21,7 +21,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 
 use crate::LedgerError;
-use crate::ledger::migrate;
+use crate::ledger::open_database;
 
 /// Public OAuth client id used by Claude Code.
 pub const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -43,8 +43,6 @@ pub const OAUTH_SCOPES_ORG: &str =
 const REFRESH_SKEW_SECS: i64 = 300;
 /// Fallback token lifetime when the token endpoint omits `expires_in`.
 const DEFAULT_EXPIRES_IN_SECS: i64 = 8 * 60 * 60;
-/// Longest error body kept from the token endpoint.
-const MAX_ERROR_BODY: usize = 4096;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// OAuth failure.
@@ -54,12 +52,10 @@ pub enum OAuthError {
     #[error("OAuth request failed: {0}")]
     Http(#[from] reqwest::Error),
     /// The token endpoint answered with a non-2xx status.
-    #[error("OAuth endpoint answered {status}: {body}")]
+    #[error("OAuth endpoint answered {status}")]
     Status {
-        /// HTTP status.
+        /// HTTP status. The response body may echo credentials and must not enter logs.
         status: u16,
-        /// Response body (truncated).
-        body: String,
     },
     /// The token response was missing a required field or had an invalid expiry.
     #[error("OAuth response: {0}")]
@@ -283,7 +279,7 @@ pub fn pkce_challenge(verifier: &str) -> String {
 ///
 /// # Errors
 /// [`OAuthError::MissingCode`] for an empty input or URL without `code`;
-/// [`OAuthError::StateMismatch`] when a supplied state differs from `expected_state`.
+/// [`OAuthError::StateMismatch`] for a redirect without state or a mismatched state.
 pub fn parse_callback(input: &str, expected_state: &str) -> Result<String, OAuthError> {
     let input = input.trim();
     if input.is_empty() {
@@ -296,6 +292,7 @@ pub fn parse_callback(input: &str, expected_state: &str) -> Result<String, OAuth
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
                 "code" => code = Some(v.into_owned()),
+                "state" if v != expected_state => return Err(OAuthError::StateMismatch),
                 "state" => state = Some(v.into_owned()),
                 _ => {}
             }
@@ -315,20 +312,20 @@ pub fn parse_callback(input: &str, expected_state: &str) -> Result<String, OAuth
                 {
                     match k.as_ref() {
                         "code" => code = Some(v.into_owned()),
+                        "state" if v != expected_state => return Err(OAuthError::StateMismatch),
                         "state" => state = Some(v.into_owned()),
                         _ => {}
                     }
                 }
             }
         }
-        if let Some(s) = state
-            && s != expected_state
-        {
+        let code = code
+            .filter(|c| !c.is_empty())
+            .ok_or(OAuthError::MissingCode)?;
+        if state.as_deref() != Some(expected_state) {
             return Err(OAuthError::StateMismatch);
         }
-        return code
-            .filter(|c| !c.is_empty())
-            .ok_or(OAuthError::MissingCode);
+        return Ok(code);
     }
     if let Some((code, state)) = input.split_once('#') {
         if state != expected_state {
@@ -370,17 +367,7 @@ impl OAuthStore {
     /// [`LedgerError`] on directory/file/schema failure.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let path = path.as_ref();
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|source| LedgerError::Io {
-                path: dir.to_owned(),
-                source,
-            })?;
-        }
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        migrate(&mut conn)?;
+        open_database(path)?;
         Ok(Self {
             path: Arc::from(path),
         })
@@ -501,14 +488,8 @@ async fn post_token(
         .await?;
     let status = resp.status();
     if !status.is_success() {
-        let bytes = resp.bytes().await.unwrap_or_default();
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.len() > MAX_ERROR_BODY {
-            text.truncate(MAX_ERROR_BODY);
-        }
         return Err(OAuthError::Status {
             status: status.as_u16(),
-            body: text,
         });
     }
     Ok(resp.json::<TokenResponse>().await?)
@@ -644,12 +625,6 @@ impl OAuthCredential {
     /// # Errors
     /// [`OAuthError`] when refresh fails, the endpoint answers an error, or persistence fails.
     pub async fn access_token(&self) -> Result<SecretString, OAuthError> {
-        {
-            let state = self.state.lock().await;
-            if !needs_refresh(state.expires_at, Timestamp::now()) {
-                return Ok(state.access_token.clone());
-            }
-        }
         let mut state = self.state.lock().await;
         if !needs_refresh(state.expires_at, Timestamp::now()) {
             return Ok(state.access_token.clone());
@@ -768,9 +743,18 @@ mod test {
         assert_eq!(parse_callback(&url, state).expect("url"), "abc/def");
         let bad = "https://platform.claude.com/oauth/code/callback?code=abc&state=other";
         assert!(matches!(
-            parse_callback(&bad, state),
+            parse_callback(bad, state),
             Err(OAuthError::StateMismatch)
         ));
+        for query in [
+            "code=abc".to_owned(),
+            format!("code=abc&state=wrong&state={state}"),
+        ] {
+            assert!(matches!(
+                parse_callback(&format!("{OAUTH_LOCAL_REDIRECT_URI}?{query}"), state),
+                Err(OAuthError::StateMismatch)
+            ));
+        }
     }
 
     #[test]
@@ -779,6 +763,17 @@ mod test {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("ledger.db");
         let store = OAuthStore::open(&path).expect("open");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("legacy mode");
+            OAuthStore::open(&path).expect("reopen");
+            assert_eq!(
+                path.metadata().expect("metadata").permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert!(store.load("a").expect("load").is_none());
         let expiry = Timestamp::from_second(1_800_000_000).expect("ts");
         let tokens = OAuthTokens::new(
@@ -804,7 +799,6 @@ mod test {
         assert!(!store.delete("a").expect("delete"));
         assert!(!format!("{tokens:?}").contains("access-1"));
         assert!(!format!("{tokens:?}").contains("refresh-1"));
-        assert_eq!(SecretString::from("x").expose_secret(), "x");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -815,9 +809,17 @@ mod test {
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
 
-        use jiff::SignedDuration;
-
         use super::OAuthCredential;
+
+        let login = OAuthLogin::new(false, OAuthRedirect::Manual).expect("login");
+        let exchange = serde_json::json!({
+            "grant_type": "authorization_code",
+            "client_id": OAUTH_CLIENT_ID,
+            "code": "test-code",
+            "state": login.state(),
+            "redirect_uri": OAUTH_REDIRECT_URI,
+            "code_verifier": login.verifier(),
+        });
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -856,20 +858,23 @@ mod test {
                             }
                         }
                         let request = String::from_utf8_lossy(&buf);
-                        assert!(
-                            request.contains("\"grant_type\":\"refresh_token\""),
-                            "{request}"
-                        );
-                        assert!(
-                            request.contains("\"refresh_token\":\"refresh-1\""),
-                            "{request}"
-                        );
-                        assert!(
-                            request.contains("9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
-                            "{request}"
-                        );
-                        seen.fetch_add(1, Ordering::SeqCst);
-                        let body = r#"{"access_token":"access-new","refresh_token":"refresh-new","expires_in":3600}"#;
+                        let (_, json) = request.split_once("\r\n\r\n").expect("HTTP body");
+                        let grant: serde_json::Value = serde_json::from_str(json).expect("grant");
+                        let body = if grant["grant_type"] == "authorization_code" {
+                            assert_eq!(grant, exchange);
+                            r#"{"access_token":"access-old","refresh_token":"refresh-1","expires_in":60}"#
+                        } else {
+                            assert_eq!(
+                                grant,
+                                serde_json::json!({
+                                    "grant_type": "refresh_token",
+                                    "client_id": OAUTH_CLIENT_ID,
+                                    "refresh_token": "refresh-1",
+                                })
+                            );
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            r#"{"access_token":"access-new","refresh_token":"refresh-new","expires_in":3600}"#
+                        };
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -890,18 +895,16 @@ mod test {
         let dir = std::env::temp_dir().join(format!("qwea-oauth-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = OAuthStore::open(dir.join("ledger.db")).expect("store");
-        let soon = Timestamp::now()
-            .checked_add(SignedDuration::from_secs(60))
-            .expect("expiry");
-        let tokens = OAuthTokens::new(
-            SecretString::from("access-old"),
-            SecretString::from("refresh-1"),
-            soon,
-        );
+        let endpoint = format!("http://{addr}/v1/oauth/token");
+        let tokens = login
+            .exchange_code_at("test-code", &endpoint)
+            .await
+            .expect("exchange");
+        let soon = tokens.expires_at();
         store.save("a", &tokens).expect("save");
         let credential = OAuthCredential::new("a", tokens, store.clone())
             .expect("credential")
-            .with_token_url(&format!("http://{addr}/v1/oauth/token"));
+            .with_token_url(&endpoint);
         let (first, second) = tokio::join!(credential.access_token(), credential.access_token());
         assert_eq!(first.expect("first").expose_secret(), "access-new");
         assert_eq!(second.expect("second").expose_secret(), "access-new");

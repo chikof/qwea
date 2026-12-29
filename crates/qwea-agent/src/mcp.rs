@@ -348,6 +348,8 @@ impl Server {
             .current_dir(&launch.dir)
             .env_remove("QWEA_KEY")
             .env_remove("QWEA_ADMIN_KEY")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .envs(&c.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

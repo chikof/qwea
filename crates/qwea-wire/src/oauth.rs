@@ -101,20 +101,16 @@ pub fn merge_beta_header(inbound: &HeaderMap) -> String {
 /// `SHA256("59cf53e54c78" + first_user_text[4,7,20] + version)`, skipping indices past the end.
 #[must_use]
 pub fn billing_suffix(first_user_text: &str, version: &str) -> String {
-    let chars: Vec<char> = first_user_text.chars().collect();
-    let sampled: String = BILLING_SAMPLES
-        .iter()
-        .filter_map(|&i| chars.get(i).copied())
-        .collect();
-    let digest = Sha256::digest(format!("{BILLING_SALT}{sampled}{version}").as_bytes());
-    let mut out = String::with_capacity(3);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in digest.iter().take(2) {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    let mut hash = Sha256::new();
+    hash.update(BILLING_SALT);
+    let mut chars = first_user_text.chars().enumerate();
+    for index in BILLING_SAMPLES {
+        if let Some((_, ch)) = chars.find(|&(i, _)| i == index) {
+            hash.update(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
     }
-    out.truncate(3);
-    out
+    let digest = hash.chain_update(version).finalize();
+    format!("{:02x}{:x}", digest[0], digest[1] >> 4)
 }
 
 /// Text of the first system billing block:
@@ -207,14 +203,6 @@ fn normalize_system(system: Option<Value>) -> Vec<Value> {
     }
 }
 
-fn has_billing_block(blocks: &[Value]) -> bool {
-    blocks.iter().any(|b| {
-        b.get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.starts_with(BILLING_HEADER_PREFIX))
-    })
-}
-
 /// Shape an Anthropic Messages request for an OAuth account: normalize `system` to text blocks,
 /// prepend the billing header and Claude Code identity blocks, and prefix outbound tool names
 /// (`tools[].name`, `tool_choice.name`, `tool_use` blocks) with `mcp_` unless already prefixed.
@@ -230,32 +218,29 @@ pub fn shape_oauth_request(
     suffix: Option<&str>,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut value: Value = serde_json::from_slice(body)?;
-    if !value.is_object() {
-        return Ok(body.to_vec());
-    }
-    let first_user = first_user_text_of(&value);
+    let computed;
+    let suffix = match suffix {
+        Some(s) => s,
+        None => {
+            computed = billing_suffix(&first_user_text_of(&value), version);
+            &computed
+        }
+    };
     let Some(root) = value.as_object_mut() else {
         return Ok(body.to_vec());
     };
     let existing = normalize_system(root.remove("system"));
-    if !has_billing_block(&existing) {
-        let suffix = suffix
-            .map(str::to_owned)
-            .unwrap_or_else(|| billing_suffix(&first_user, version));
-        let mut blocks = Vec::with_capacity(existing.len() + 2);
-        blocks.push(json!({
-            "type": "text",
-            "text": billing_header_text(version, &suffix),
-        }));
-        blocks.push(json!({
-            "type": "text",
-            "text": CLAUDE_CODE_SYSTEM_PROMPT,
-        }));
-        blocks.extend(existing);
-        root.insert("system".to_owned(), Value::Array(blocks));
-    } else {
-        root.insert("system".to_owned(), Value::Array(existing));
-    }
+    let mut blocks = Vec::with_capacity(existing.len() + 2);
+    blocks.push(json!({
+        "type": "text",
+        "text": billing_header_text(version, suffix),
+    }));
+    blocks.push(json!({
+        "type": "text",
+        "text": CLAUDE_CODE_SYSTEM_PROMPT,
+    }));
+    blocks.extend(existing);
+    root.insert("system".to_owned(), Value::Array(blocks));
     if let Some(Value::Array(tools)) = root.get_mut("tools") {
         for tool in tools {
             rewrite_name(tool);
@@ -454,6 +439,26 @@ mod test {
             billing_header_text("2.1.336", "abc"),
             "x-anthropic-billing-header: cc_version=2.1.336.abc; cc_entrypoint=sdk-cli;"
         );
+    }
+
+    #[test]
+    fn caller_billing_text_cannot_displace_oauth_blocks() {
+        let req = json!({
+            "system": ["existing", {"type":"text", "text":"x-anthropic-billing-header: stale", "cache_control":{"type":"ephemeral"}}],
+            "messages": [
+                {"role":"assistant", "content":"not sampled"},
+                {"role":"user", "content":[{"type":"text","text":"éabc"},{"type":"text","text":"e"}]}
+            ]
+        });
+        let out = shape_oauth_request(req.to_string().as_bytes(), "1.2.336", None).expect("shape");
+        let v: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(
+            v["system"][0]["text"],
+            billing_header_text("1.2.336", "bfd")
+        );
+        assert_eq!(v["system"][1]["text"], CLAUDE_CODE_SYSTEM_PROMPT);
+        assert_eq!(v["system"][2]["text"], "existing");
+        assert_eq!(v["system"][3], req["system"][1]);
     }
 
     #[test]
