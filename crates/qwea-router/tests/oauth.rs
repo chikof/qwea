@@ -12,8 +12,8 @@ use axum::response::Response;
 use axum::routing::post;
 use bytes::Bytes;
 use qwea_ledger::{FootprintTable, Ledger, OAuthStore, OAuthTokens, PriceTable};
+use qwea_oauth::anthropic::{CLAUDE_CODE_SYSTEM_PROMPT, billing_suffix};
 use qwea_router::{App, RouterConfig, auth, router};
-use qwea_wire::{CLAUDE_CODE_SYSTEM_PROMPT, billing_suffix};
 use secrecy::SecretString;
 
 const SSE: &str = "event: message_start\n\
@@ -212,7 +212,8 @@ async fn count_tokens_and_messages_share_the_session_billing_suffix() {
         assert_eq!(r.status(), StatusCode::OK);
         r.bytes().await.unwrap();
     }
-    let expected = qwea_wire::billing_header_text("9.9.9", &billing_suffix("abcde", "9.9.9"));
+    let expected =
+        qwea_oauth::anthropic::billing_header_text("9.9.9", &billing_suffix("abcde", "9.9.9"));
     let seen = h.fake.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     for request in &*seen {

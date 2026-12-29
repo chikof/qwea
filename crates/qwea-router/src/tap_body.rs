@@ -6,11 +6,9 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt as _};
+use qwea_oauth::anthropic::{OAuthSseRewriter, strip_mcp_tool_names_json};
 use qwea_pool::Lease;
-use qwea_wire::{
-    ChatSseTap, OAuthSseRewriter, SseUsageTap, parse_chat_usage, parse_message_usage,
-    strip_mcp_tool_names_json,
-};
+use qwea_wire::{ChatSseTap, SseUsageTap, parse_chat_usage, parse_message_usage};
 
 use crate::accounting::{Accounting, CLIENT_CLOSED, RecordTemplate, UPSTREAM_BROKE};
 use crate::cross::StreamTranslator;

@@ -4,10 +4,10 @@ use bytes::Bytes;
 use http::header::InvalidHeaderValue;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use jiff::{Span, Timestamp, tz::TimeZone};
+use qwea_oauth::anthropic::{merge_beta_header, oauth_headers};
 use qwea_pool::Outcome;
 use qwea_wire::{
-    ErrorBody, OpenAiErrorBody, Provider, RateLimitSnapshot, merge_beta_header, oauth_headers,
-    openai_retry_after, retry_after,
+    ErrorBody, OpenAiErrorBody, Provider, RateLimitSnapshot, openai_retry_after, retry_after,
 };
 use secrecy::ExposeSecret as _;
 
@@ -25,10 +25,13 @@ pub(crate) struct Upstream {
     anthropic_base: String,
     openai_base: String,
     claude_code_version: String,
+    #[cfg(test)]
+    pub(crate) codex_url: Option<reqwest::Url>,
 }
 
 /// Failure while building or sending an upstream request.
 pub(crate) enum SendError {
+    Auth,
     /// The request could not be sent.
     Http(reqwest::Error),
     /// A generated header value was not valid.
@@ -61,6 +64,7 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(e) => write!(f, "{e}"),
+            Self::Auth => f.write_str("invalid subscription authentication"),
             Self::Header(e) => write!(f, "{e}"),
         }
     }
@@ -96,6 +100,8 @@ impl Upstream {
             anthropic_base,
             openai_base,
             claude_code_version: claude_code_version.to_owned(),
+            #[cfg(test)]
+            codex_url: None,
         })
     }
 
@@ -120,6 +126,19 @@ impl Upstream {
         stream: bool,
     ) -> Result<reqwest::Response, SendError> {
         let (base, h) = match auth {
+            ResolvedAuth::ChatGpt(access) => {
+                let req = qwea_oauth::chatgpt::request(&self.client, access, body)
+                    .map_err(|_| SendError::Auth)?;
+                #[cfg(test)]
+                let req = {
+                    let mut r = req;
+                    if let Some(url) = &self.codex_url {
+                        *r.url_mut() = url.clone();
+                    }
+                    r
+                };
+                return Ok(self.client.execute(req).await?);
+            }
             ResolvedAuth::ApiKey(account_auth) => {
                 let mut h = HeaderMap::new();
                 let base = match provider {
@@ -135,6 +154,7 @@ impl Upstream {
                         &self.anthropic_base
                     }
                     Provider::OpenAi => &self.openai_base,
+                    Provider::ChatGpt => return Err(SendError::Auth),
                 };
                 for name in [header::CONTENT_TYPE, header::ACCEPT] {
                     if let Some(v) = inbound.get(&name) {
@@ -203,7 +223,8 @@ pub(crate) fn classify(
 ) -> Outcome {
     match provider {
         Provider::Anthropic => classify_anthropic(status, headers, body, now_wall),
-        Provider::OpenAi => classify_openai(status, headers, body, now_wall),
+        Provider::ChatGpt if status == StatusCode::FORBIDDEN => Outcome::Invalid,
+        Provider::OpenAi | Provider::ChatGpt => classify_openai(status, headers, body, now_wall),
     }
 }
 

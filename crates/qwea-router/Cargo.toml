@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+qwea-oauth.workspace = true
 qwea-wire.workspace = true
 qwea-translate.workspace = true
 qwea-ledger.workspace = true

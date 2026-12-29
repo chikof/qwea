@@ -2,10 +2,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use qwea_wire::{
-    DEFAULT_CLAUDE_CODE_VERSION, ErrorBody, billing_suffix, first_user_message_text,
-    is_oauth_token, oauth_headers, shape_oauth_request,
+use qwea_oauth::{OAuthCredential, chatgpt::ChatGpt};
+use secrecy::ExposeSecret as _;
+#[derive(Clone, Debug)]
+enum Stored {
+    Claude(OAuthCredential),
+    ChatGpt(OAuthCredential<ChatGpt>, String),
+}
+
+use qwea_oauth::anthropic::{
+    DEFAULT_CLAUDE_CODE_VERSION, billing_suffix, first_user_message_text, is_oauth_token,
+    oauth_headers, shape_oauth_request,
 };
+use qwea_wire::ErrorBody;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
@@ -35,6 +44,7 @@ pub struct Client {
     http: reqwest::Client,
     url: Box<str>,
     key: HeaderValue,
+    stored: Option<Stored>,
     /// OAuth mode: send Claude Code headers and shape request bodies.
     oauth: bool,
     /// Billing suffix pinned for this conversation's OAuth requests.
@@ -89,12 +99,29 @@ impl Client {
             http: http.build()?,
             url: url.into(),
             key,
+            stored: None,
             oauth,
             suffix: Arc::new(Mutex::new(None)),
             vision: true,
         })
     }
 
+    /// Use a rotating Claude subscription at its official origin.
+    /// # Errors
+    /// HTTP client construction failed.
+    pub fn stored_claude(c: OAuthCredential) -> Result<Self, AgentError> {
+        let mut client = Self::build("https://api.anthropic.com", "", true)?;
+        client.stored = Some(Stored::Claude(c));
+        Ok(client)
+    }
+    /// Use a rotating ChatGPT subscription without a router.
+    /// # Errors
+    /// HTTP client construction failed.
+    pub fn chatgpt(c: OAuthCredential<ChatGpt>, model: &str) -> Result<Self, AgentError> {
+        let mut client = Self::build("https://chatgpt.com", "", false)?;
+        client.stored = Some(Stored::ChatGpt(c, model.into()));
+        Ok(client)
+    }
     /// Whether this client talks to Anthropic with an OAuth token.
     #[must_use]
     pub fn is_oauth(&self) -> bool {
@@ -116,6 +143,9 @@ impl Client {
     /// which is remembered, and its real context window. `None` when the server does not say,
     /// or does not answer soon.
     pub async fn probe(&mut self, model: &str) -> Option<u64> {
+        if self.stored.is_some() {
+            return None;
+        }
         #[derive(Deserialize)]
         struct Models {
             data: Vec<Entry>,
@@ -162,7 +192,13 @@ impl Client {
     /// POST `body` and read the streamed answer. Connect errors, 429, 529 and 5xx are retried
     /// up to three times, only while no response byte has been read.
     pub(crate) async fn turn(&self, body: Bytes, sink: &Sink) -> Result<Turn, AgentError> {
-        let body = if self.oauth {
+        let body = if matches!(self.stored, Some(Stored::ChatGpt(..))) {
+            Bytes::from(
+                qwea_translate::messages_to_chat(&body)
+                    .and_then(|chat| qwea_translate::chat_to_codex(&chat))
+                    .map_err(|_| AgentError::Stream("unsupported ChatGPT request"))?,
+            )
+        } else if self.oauth {
             let suffix = {
                 let mut pinned = self
                     .suffix
@@ -187,10 +223,21 @@ impl Client {
         };
         let mut attempt = 0;
         loop {
-            let sent = if self.oauth {
-                let mut headers =
-                    oauth_headers(self.token_str(), true, DEFAULT_CLAUDE_CODE_VERSION)
-                        .map_err(|_| AgentError::BadKey)?;
+            let sent = if let Some(Stored::ChatGpt(c, _)) = &self.stored {
+                let access = c.access().await.map_err(|_| AgentError::BadKey)?;
+                let request = qwea_oauth::chatgpt::request(&self.http, &access, body.clone())
+                    .map_err(|_| AgentError::BadKey)?;
+                self.http.execute(request).await
+            } else if self.oauth {
+                let stored;
+                let token = if let Some(Stored::Claude(c)) = &self.stored {
+                    stored = c.access_token().await.map_err(|_| AgentError::BadKey)?;
+                    stored.expose_secret()
+                } else {
+                    self.token_str()
+                };
+                let mut headers = oauth_headers(token, true, DEFAULT_CLAUDE_CODE_VERSION)
+                    .map_err(|_| AgentError::BadKey)?;
                 headers.insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -214,12 +261,22 @@ impl Client {
             };
             let (wait, reason) = match sent {
                 Ok(resp) if resp.status().is_success() => {
+                    if let Some(Stored::ChatGpt(_, model)) = &self.stored {
+                        return codex_turn(resp, model, sink).await;
+                    }
                     return stream_reader::read_turn(resp, sink, self.oauth).await;
                 }
                 Ok(resp) if retryable(resp.status()) && attempt < MAX_RETRIES => (
                     wait_for(resp.headers(), attempt),
                     format!("HTTP {}", resp.status().as_u16()),
                 ),
+                Ok(resp) if matches!(self.stored, Some(Stored::ChatGpt(..))) => {
+                    return Err(AgentError::Api {
+                        status: resp.status().as_u16(),
+                        kind: "api_error".into(),
+                        message: "subscription request failed".into(),
+                    });
+                }
                 Ok(resp) => return Err(api_error(resp).await),
                 Err(e) if e.is_connect() && attempt < MAX_RETRIES => {
                     (BACKOFF[attempt], AgentError::Http(e).to_string())
@@ -236,6 +293,22 @@ impl Client {
     }
 }
 
+async fn codex_turn(mut resp: Response, model: &str, sink: &Sink) -> Result<Turn, AgentError> {
+    let mut decoder = qwea_translate::CodexToChatStream::new(
+        model,
+        jiff::Timestamp::now().as_second().unsigned_abs(),
+    );
+    let mut messages = qwea_translate::ChatToMessagesStream::new();
+    let mut reader = stream_reader::Reader::new(sink);
+    let failed = |_| AgentError::Stream("invalid ChatGPT stream");
+    while let Some(chunk) = resp.chunk().await? {
+        let chat = decoder.push(&chunk).map_err(failed)?;
+        reader.push(&messages.push(&chat))?;
+    }
+    decoder.finish().map_err(failed)?;
+    reader.push(&messages.finish())?;
+    reader.finish()
+}
 fn wait_for(headers: &HeaderMap, attempt: usize) -> Duration {
     qwea_wire::retry_after(headers).map_or(BACKOFF[attempt], |d| d.min(MAX_WAIT))
 }
@@ -438,7 +511,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn oauth_sends_claude_code_headers_shapes_body_pins_suffix_and_strips_mcp() {
-        use qwea_wire::{CLAUDE_CODE_SYSTEM_PROMPT, billing_suffix};
+        use qwea_oauth::anthropic::{CLAUDE_CODE_SYSTEM_PROMPT, billing_suffix};
 
         let seen: Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -510,33 +583,51 @@ data: {\"type\":\"message_stop\"}\n\n";
             headers["user-agent"],
             format!(
                 "claude-cli/{} (external, cli)",
-                qwea_wire::DEFAULT_CLAUDE_CODE_VERSION
+                qwea_oauth::anthropic::DEFAULT_CLAUDE_CODE_VERSION
             )
         );
         assert_eq!(headers["x-app"], "cli");
         let beta = headers["anthropic-beta"].to_str().expect("beta");
-        for flag in qwea_wire::OAUTH_BETAS {
+        for flag in qwea_oauth::anthropic::OAUTH_BETAS {
             assert!(beta.contains(flag), "{beta}");
         }
-        let suffix = billing_suffix(first, qwea_wire::DEFAULT_CLAUDE_CODE_VERSION);
+        let suffix = billing_suffix(first, qwea_oauth::anthropic::DEFAULT_CLAUDE_CODE_VERSION);
         let system = value["system"].as_array().expect("system");
         assert_eq!(system.len(), 3);
         assert_eq!(
             system[0]["text"],
             format!(
                 "x-anthropic-billing-header: cc_version={}.{suffix}; cc_entrypoint=sdk-cli;",
-                qwea_wire::DEFAULT_CLAUDE_CODE_VERSION
+                qwea_oauth::anthropic::DEFAULT_CLAUDE_CODE_VERSION
             )
         );
         assert_eq!(system[1]["text"], CLAUDE_CODE_SYSTEM_PROMPT);
         assert_eq!(system[2]["text"], "be nice");
         assert_eq!(value["tools"][0]["name"], "mcp_read");
         assert_eq!(seen[1].1["system"][0]["text"], system[0]["text"]);
-        let version = qwea_wire::DEFAULT_CLAUDE_CODE_VERSION;
+        let version = qwea_oauth::anthropic::DEFAULT_CLAUDE_CODE_VERSION;
         let fork_suffix = billing_suffix("different message text", version);
         assert_eq!(
             seen[2].1["system"][0]["text"],
-            qwea_wire::billing_header_text(version, &fork_suffix)
+            qwea_oauth::anthropic::billing_header_text(version, &fork_suffix)
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn codex_stream_reaches_agent() {
+    let response = axum::http::Response::new(reqwest::Body::from(
+        r#"data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"hello"}
+
+data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}
+
+"#,
+    ));
+    let turn = codex_turn(response.into(), "chatgpt/gpt-5", &Sink::Null)
+        .await
+        .expect("turn");
+    assert_eq!(turn.counts.output, 3);
 }

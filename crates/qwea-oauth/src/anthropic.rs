@@ -8,7 +8,7 @@ use http::header::{self, HeaderMap, HeaderValue, InvalidHeaderValue};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::sse_events::SseEvents;
+use qwea_wire::SseEvents;
 
 /// Claude Code version put in the User-Agent and billing header when none is configured.
 pub const DEFAULT_CLAUDE_CODE_VERSION: &str = "2.1.336";

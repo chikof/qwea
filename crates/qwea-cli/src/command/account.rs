@@ -3,12 +3,13 @@
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
 
-use qwea_ledger::{
-    OAUTH_LOCAL_REDIRECT_URI, OAuthError, OAuthLogin, OAuthRedirect, OAuthStore, OAuthTokens,
-    parse_callback,
+use qwea_ledger::{OAuthStore, OAuthTokens};
+use qwea_oauth::anthropic::is_oauth_token;
+use qwea_oauth::{
+    OAuthError, OAuthLogin, OAuthProvider, RedirectMode, parse_callback, parse_redirect,
 };
 use qwea_router::{AccountConfig, RouterConfig};
-use qwea_wire::{Provider, is_oauth_token};
+use qwea_wire::Provider;
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -123,6 +124,7 @@ fn read_callback() -> Result<String, CliError> {
 /// Accept one localhost callback request and return its authorization code when the state matches.
 async fn wait_callback(
     listener: &tokio::net::TcpListener,
+    redirect: &str,
     expected_state: &str,
 ) -> Result<String, CliError> {
     let mut stream = {
@@ -141,18 +143,32 @@ async fn wait_callback(
             break;
         }
     }
-    let text = String::from_utf8_lossy(&request);
+    if request.len() > 32 * 1024 || !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        return Err(OAuthError::MissingCode.into());
+    }
+    let text = std::str::from_utf8(&request).map_err(|_| OAuthError::MissingCode)?;
+    let (authority, path) = redirect
+        .trim_start_matches("http://")
+        .split_once('/')
+        .ok_or(OAuthError::MissingCode)?;
+    let mut hosts = text
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"));
     let outcome = text
         .lines()
         .next()
-        .and_then(|line| line.strip_prefix("GET /callback?"))
+        .and_then(|line| line.strip_prefix("GET /"))
         .and_then(|rest| rest.split_once(' '))
+        .and_then(|(target, _)| target.split_once('?'))
+        .filter(|(p, _)| {
+            *p == path
+                && hosts.next().is_some_and(|(_, v)| v.trim() == authority)
+                && hosts.next().is_none()
+        })
         .ok_or(OAuthError::MissingCode)
-        .and_then(|(query, _)| {
-            parse_callback(
-                &format!("{OAUTH_LOCAL_REDIRECT_URI}?{query}"),
-                expected_state,
-            )
+        .and_then(|(_, query)| {
+            parse_redirect(&format!("{redirect}?{query}"), redirect, expected_state)
         });
     let (status, body) = match &outcome {
         Ok(_) => (
@@ -174,69 +190,130 @@ async fn wait_callback(
 }
 
 /// Ensure the account is configured as an OAuth account and store the refreshed token pair.
-fn save_login(config: &Path, label: &str, tokens: &OAuthTokens) -> Result<(), CliError> {
-    edit_config(config, |cfg| {
-        if let Some(existing) = cfg.accounts.iter().find(|a| a.label == label) {
-            if !existing.oauth || existing.provider != Provider::Anthropic {
-                return Err(CliError::Duplicate {
-                    kind: "account",
-                    label: label.to_owned(),
-                    path: config.to_owned(),
-                });
-            }
-        } else {
-            cfg.accounts.push(AccountConfig {
-                label: label.to_owned(),
-                provider: Provider::Anthropic,
-                api_key: None,
-                oauth: true,
+async fn save_login(config: &Path, label: &str, tokens: &OAuthTokens) -> Result<(), CliError> {
+    let store = OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?;
+    let _lock = qwea_oauth::lock_label(&store, label).await?;
+    let mut inserted = false;
+    let result = edit_config(config, |cfg| {
+        if cfg.accounts.iter().any(|a| a.label == label) || store.load(label)?.is_some() {
+            return Err(CliError::Duplicate {
+                kind: "account",
+                label: label.into(),
+                path: config.into(),
             });
         }
+        cfg.accounts.push(AccountConfig {
+            label: label.into(),
+            provider: tokens.provider,
+            api_key: None,
+            oauth: true,
+        });
+        store.save(label, tokens)?;
+        inserted = true;
         Ok(())
-    })?;
-    let store = OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?;
-    store.save(label, tokens)?;
-    Ok(())
+    });
+    if inserted && result.is_err() {
+        store.delete(label)?;
+    }
+    result
 }
 
 /// `qwea account login`: PKCE OAuth login, store tokens in SQLite and configure the account.
 pub(crate) async fn login(
     config: &Path,
     label: &str,
+    provider: Provider,
     org: bool,
     local: bool,
+    manual: bool,
 ) -> Result<(), CliError> {
-    let redirect = if local {
-        OAuthRedirect::Local
-    } else {
-        OAuthRedirect::Manual
-    };
-    let login = OAuthLogin::new(org, redirect)?;
-    let listener = if local {
-        Some(
-            tokio::net::TcpListener::bind(("127.0.0.1", 53692))
-                .await
-                .map_err(CliError::Io)?,
+    use qwea_oauth::chatgpt::ChatGpt;
+    use tokio::net::TcpListener;
+    if provider == Provider::OpenAi || (org && provider != Provider::Anthropic) {
+        return Err(OAuthError::Response(
+            "login requires anthropic or chatgpt; --org is Claude-only".into(),
         )
-    } else {
-        None
-    };
-    println!("{}", login.authorize_url());
-    let code = if let Some(listener) = listener {
-        eprintln!("waiting for callback on {OAUTH_LOCAL_REDIRECT_URI}");
-        wait_callback(&listener, login.state()).await?
-    } else {
-        if std::io::stdin().is_terminal() {
-            eprintln!("open the URL above, sign in, then paste the callback below");
+        .into());
+    }
+    if RouterConfig::load_for_edit(config)?
+        .accounts
+        .iter()
+        .any(|a| a.label == label)
+        || OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?
+            .load(label)?
+            .is_some()
+    {
+        return Err(CliError::Duplicate {
+            kind: "account",
+            label: label.into(),
+            path: config.into(),
+        });
+    }
+    let tokens = if provider == Provider::ChatGpt {
+        let mut registration = ChatGpt::default();
+        let listener = if manual {
+            None
         } else {
-            eprintln!("open the URL above and pipe the callback from stdin");
-        }
-        parse_callback(&read_callback()?, login.state())?
+            Some(match TcpListener::bind(("127.0.0.1", 1455)).await {
+                Ok(listener) => listener,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    registration.alternate_port = true;
+                    TcpListener::bind(("127.0.0.1", 1457)).await?
+                }
+                Err(e) => return Err(e.into()),
+            })
+        };
+        authorize(registration, listener).await?
+    } else {
+        let listener = if local {
+            Some(TcpListener::bind(("127.0.0.1", 53692)).await?)
+        } else {
+            None
+        };
+        authorize(
+            qwea_oauth::Anthropic {
+                org,
+                ..Default::default()
+            },
+            listener,
+        )
+        .await?
     };
-    let tokens = login.exchange_code(&code).await?;
-    save_login(config, label, &tokens)?;
+    save_login(config, label, &tokens).await?;
     eprintln!("logged in account `{label}` (restart the router to pick it up)");
     Ok(())
+}
+
+async fn authorize<P: OAuthProvider>(
+    provider: P,
+    listener: Option<tokio::net::TcpListener>,
+) -> Result<OAuthTokens, CliError> {
+    let claude = provider.provider() == Provider::Anthropic;
+    let login = OAuthLogin::new(
+        provider,
+        if listener.is_some() {
+            RedirectMode::Local
+        } else {
+            RedirectMode::Manual
+        },
+    )?;
+    println!("{}", login.authorize_url()?);
+    let code = if let Some(listener) = listener {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            wait_callback(&listener, login.redirect_uri(), login.state()),
+        )
+        .await
+        .map_err(|_| OAuthError::Response("callback timeout".into()))??
+    } else {
+        let input = read_callback()?;
+        if claude && !input.trim().contains("://") {
+            parse_callback(&input, login.state())?
+        } else {
+            parse_redirect(&input, login.redirect_uri(), login.state())?
+        }
+    };
+    Ok(login.exchange_code(&code).await?)
 }
 
 pub(crate) fn list(config: &Path) -> Result<(), CliError> {
@@ -257,7 +334,9 @@ pub(crate) fn list(config: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn remove(config: &Path, label: &str) -> Result<(), CliError> {
+pub(crate) async fn remove(config: &Path, label: &str) -> Result<(), CliError> {
+    let store = OAuthStore::open(RouterConfig::data_dir().join("ledger.db"))?;
+    let _lock = qwea_oauth::lock_label(&store, label).await?;
     let stored = edit_config(config, |cfg| {
         let Some(index) = cfg.accounts.iter().position(|a| a.label == label) else {
             return Err(CliError::NotFound {
@@ -269,10 +348,7 @@ pub(crate) fn remove(config: &Path, label: &str) -> Result<(), CliError> {
         Ok(cfg.accounts.remove(index).oauth)
     })?;
     if stored {
-        let db = RouterConfig::data_dir().join("ledger.db");
-        if db.exists() {
-            OAuthStore::open(&db)?.delete(label)?;
-        }
+        store.delete(label)?;
     }
     eprintln!("removed account `{label}` (restart the router to apply)");
     Ok(())
@@ -289,6 +365,8 @@ mod test {
         for (target, valid) in [
             ("/callback?code=a%2Fb&state=expected", true),
             ("/callback?code=a", false),
+            ("/callback?code=a&code=b&state=expected", false),
+            ("/callback?code=a&state=expected&error=denied", false),
             ("/other?code=a&state=expected", false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -312,8 +390,10 @@ mod test {
                     .expect("response");
                 response
             };
-            let (code, response) =
-                tokio::join!(super::wait_callback(&listener, "expected"), browser);
+            let (code, response) = tokio::join!(
+                super::wait_callback(&listener, "http://localhost/callback", "expected"),
+                browser
+            );
             if valid {
                 assert_eq!(code.expect("code"), "a/b");
                 assert!(response.starts_with("HTTP/1.1 200"));

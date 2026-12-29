@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use qwea_wire::{DEFAULT_CLAUDE_CODE_VERSION, Provider, is_oauth_token};
+use qwea_oauth::anthropic::{DEFAULT_CLAUDE_CODE_VERSION, is_oauth_token};
+use qwea_wire::Provider;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -283,6 +284,9 @@ impl RouterConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         unique("account", self.accounts.iter().map(|a| a.label.as_str()))?;
         for a in &self.accounts {
+            if a.provider == Provider::ChatGpt && !a.oauth {
+                return Err(ConfigError::Invalid("chatgpt requires stored OAuth".into()));
+            }
             match (a.oauth, &a.api_key) {
                 (true, Some(_)) => {
                     return Err(ConfigError::Invalid(format!(
@@ -296,9 +300,9 @@ impl RouterConfig {
                         a.label
                     )));
                 }
-                (true, None) if a.provider != Provider::Anthropic => {
+                (true, None) if a.provider == Provider::OpenAi => {
                     return Err(ConfigError::Invalid(format!(
-                        "account `{}`: oauth is only supported for anthropic accounts",
+                        "account `{}`: oauth is only supported for anthropic or chatgpt accounts",
                         a.label
                     )));
                 }

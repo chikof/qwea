@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use qwea_wire::{SseEvents, SseUsageTap, TokenCounts, strip_mcp_tool_prefix};
+use qwea_oauth::anthropic::strip_mcp_tool_prefix;
+use qwea_wire::{SseEvents, SseUsageTap, TokenCounts};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 

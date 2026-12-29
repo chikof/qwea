@@ -5,8 +5,8 @@ use http::header::{self, InvalidHeaderValue};
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-/// Upstream API an account belongs to. An enum, not a trait: two known providers, so enum
-/// dispatch stays simpler; revisit when a third one has a different shape.
+/// Upstream API an account belongs to. An enum, not a trait: three known providers, so enum
+/// dispatch stays simpler; revisit when another one has a different shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -15,6 +15,8 @@ pub enum Provider {
     Anthropic,
     /// OpenAI API (`Authorization: Bearer`).
     OpenAi,
+    /// Native ChatGPT subscription.
+    ChatGpt,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -22,27 +24,30 @@ const _: () = assert!(std::mem::size_of::<Provider>() == 1);
 
 /// `FromStr` input that names no provider.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown provider `{0}` (expected `anthropic` or `openai`)")]
+#[error("unknown provider `{0}` (expected `anthropic`, `chatgpt` or `openai`)")]
 pub struct ParseProviderError(String);
 
 impl Provider {
-    /// Provider that serves `model`: ids starting with `claude-` go to Anthropic, every other id
+    /// Provider that serves `model`: `chatgpt/` selects subscriptions, ids starting with `claude-` go to Anthropic, every other id
     /// to OpenAI.
     #[must_use]
     pub fn for_model(model: &str) -> Self {
-        if model.starts_with("claude-") {
+        if model.starts_with("chatgpt/") {
+            Self::ChatGpt
+        } else if model.starts_with("claude-") {
             Self::Anthropic
         } else {
             Self::OpenAi
         }
     }
 
-    /// Config and display name: `anthropic` or `openai`.
+    /// Config and display name: `anthropic`, `chatgpt` or `openai`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+            Self::ChatGpt => "chatgpt",
         }
     }
 
@@ -51,7 +56,7 @@ impl Provider {
     pub fn auth_header(self) -> HeaderName {
         match self {
             Self::Anthropic => HeaderName::from_static("x-api-key"),
-            Self::OpenAi => header::AUTHORIZATION,
+            Self::OpenAi | Self::ChatGpt => header::AUTHORIZATION,
         }
     }
 
@@ -62,7 +67,7 @@ impl Provider {
     pub fn auth_value(self, key: &str) -> Result<HeaderValue, InvalidHeaderValue> {
         match self {
             Self::Anthropic => HeaderValue::from_str(key),
-            Self::OpenAi => HeaderValue::from_str(&format!("Bearer {key}")),
+            Self::OpenAi | Self::ChatGpt => HeaderValue::from_str(&format!("Bearer {key}")),
         }
     }
 }
@@ -80,6 +85,7 @@ impl FromStr for Provider {
         match s {
             "anthropic" => Ok(Self::Anthropic),
             "openai" => Ok(Self::OpenAi),
+            "chatgpt" => Ok(Self::ChatGpt),
             other => Err(ParseProviderError(other.to_owned())),
         }
     }
@@ -97,7 +103,8 @@ mod test {
             Provider::for_model("claude-sonnet-5-20260101"),
             Provider::Anthropic
         );
-        for m in ["gpt-4o", "o3", "claude", "Claude-x", ""] {
+        assert_eq!(Provider::for_model("chatgpt/gpt-5"), Provider::ChatGpt);
+        for m in ["ChatGPT/gpt-5", "gpt-4o", "o3", "claude", "Claude-x", ""] {
             assert_eq!(Provider::for_model(m), Provider::OpenAi, "{m}");
         }
     }
@@ -105,7 +112,7 @@ mod test {
     #[test]
     fn names_roundtrip_and_default_is_anthropic() {
         assert_eq!(Provider::default(), Provider::Anthropic);
-        for p in [Provider::Anthropic, Provider::OpenAi] {
+        for p in [Provider::Anthropic, Provider::OpenAi, Provider::ChatGpt] {
             assert_eq!(p.to_string().parse(), Ok(p));
         }
         assert!("gemini".parse::<Provider>().is_err());

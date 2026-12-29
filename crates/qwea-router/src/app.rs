@@ -11,9 +11,11 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode};
-use qwea_ledger::{FootprintTable, Ledger, OAuthCredential, OAuthError, PriceTable};
+use qwea_ledger::{FootprintTable, Ledger, PriceTable};
+use qwea_oauth::anthropic::{billing_suffix, first_user_message_text, is_oauth_token};
+use qwea_oauth::{OAuthCredential, OAuthError};
 use qwea_pool::{AccountId, Pool, PoolConfig};
-use qwea_wire::{Provider, billing_suffix, first_user_message_text, is_oauth_token};
+use qwea_wire::Provider;
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::watch;
 
@@ -40,6 +42,7 @@ pub(crate) enum AccountAuth {
     OAuthStatic(SecretString),
     /// Stored OAuth credential refreshed and persisted by the ledger.
     OAuthStored(OAuthCredential),
+    ChatGpt(OAuthCredential<qwea_oauth::chatgpt::ChatGpt>),
 }
 
 /// Auth material resolved for one upstream attempt.
@@ -48,6 +51,7 @@ pub(crate) enum ResolvedAuth {
     ApiKey(HeaderValue),
     /// OAuth access token.
     OAuth(SecretString),
+    ChatGpt(qwea_oauth::Access),
 }
 
 impl AccountAuth {
@@ -59,6 +63,7 @@ impl AccountAuth {
         match self {
             Self::ApiKey(key) => Ok(ResolvedAuth::ApiKey(key.clone())),
             Self::OAuthStatic(token) => Ok(ResolvedAuth::OAuth(token.clone())),
+            Self::ChatGpt(c) => Ok(ResolvedAuth::ChatGpt(c.access().await?)),
             Self::OAuthStored(credential) => {
                 Ok(ResolvedAuth::OAuth(credential.access_token().await?))
             }
@@ -135,18 +140,28 @@ impl App {
         let store = ledger.oauth_store();
         let mut accounts = HashMap::new();
         for a in &cfg.accounts {
-            let auth = if a.oauth {
-                let tokens = store
-                    .load(&a.label)
-                    .map_err(OAuthError::from)
-                    .and_then(|t| t.ok_or_else(|| OAuthError::MissingCredential(a.label.clone())))
-                    .and_then(|tokens| {
-                        OAuthCredential::new(a.label.as_str(), tokens, store.clone())
-                    })
+            let auth = if a.provider == Provider::ChatGpt {
+                AccountAuth::ChatGpt(
+                    OAuthCredential::new(
+                        qwea_oauth::chatgpt::ChatGpt::default(),
+                        a.label.as_str(),
+                        store.clone(),
+                    )
                     .map_err(|source| ServeError::AccountOAuth {
                         label: a.label.clone(),
                         source: Box::new(source),
-                    })?;
+                    })?,
+                )
+            } else if a.oauth {
+                let tokens = OAuthCredential::new(
+                    qwea_oauth::Anthropic::default(),
+                    a.label.as_str(),
+                    store.clone(),
+                )
+                .map_err(|source| ServeError::AccountOAuth {
+                    label: a.label.clone(),
+                    source: Box::new(source),
+                })?;
                 AccountAuth::OAuthStored(tokens)
             } else {
                 let key = a
@@ -476,5 +491,71 @@ mod test {
         assert!(err.to_string().contains("requires a loopback"), "{err}");
         ledger.close(writer).expect("close");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}
+
+#[cfg(test)]
+mod subscription_test {
+    use super::{App, Arc, FootprintTable, Ledger, PriceTable, Router, RouterConfig, post, router};
+    use qwea_ledger::OAuthTokens;
+    use serde_json::{Value, json};
+    #[tokio::test]
+    async fn subscription_both_wires_and_modes() {
+        let upstream=Router::new().route("/responses",post(|headers:http::HeaderMap,axum::Json(body):axum::Json<Value>|async move{
+            assert_eq!(headers["authorization"],"Bearer bearer");assert_eq!(headers["chatgpt-account-id"],"account");assert!(!headers.contains_key("x-api-key"));
+            assert_eq!(body["model"],"gpt-5");assert_eq!(body["stream"],true);assert_eq!(body["store"],false);
+            r#"data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"hello"}
+
+data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}
+
+"#
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+        let (key, hash) = crate::auth::generate();
+        let cfg:RouterConfig=toml::from_str(&format!("[[client_key]]\nlabel='u'\nsha256='{hash}'\n[[account]]\nlabel='sub'\nprovider='chatgpt'\noauth=true")).expect("config");
+        cfg.validate().expect("valid");
+        let dir = std::env::temp_dir().join(format!("qwea-sub-{}", std::process::id()));
+        let (ledger, writer) = Ledger::open(&dir.join("ledger.db")).expect("db");
+        std::thread::spawn(move || writer.run());
+        let mut tokens = OAuthTokens::new(
+            String::from("bearer").into(),
+            String::from("refresh").into(),
+            jiff::Timestamp::MAX,
+        );
+        tokens.provider = qwea_wire::Provider::ChatGpt;
+        tokens.account_id = Some("account".into());
+        ledger.oauth_store().save("sub", &tokens).expect("save");
+        let mut app = App::new(
+            &cfg,
+            ledger,
+            PriceTable::load(PriceTable::EMBEDDED, None).expect("prices"),
+            FootprintTable::load(FootprintTable::EMBEDDED, None).expect("fp"),
+        )
+        .expect("app");
+        Arc::get_mut(&mut app.s).expect("unique").upstream.codex_url =
+            Some(format!("http://{addr}/responses").parse().expect("url"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, router(app)).await.expect("serve") });
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        for path in ["messages", "chat/completions"] {
+            for stream in [false, true] {
+                let response=client.post(format!("http://{addr}/v1/{path}")).header("x-api-key",&key).json(&json!({"model":"chatgpt/gpt-5","max_tokens":16,"stream":stream,"messages":[{"role":"user","content":"hi"}]})).send().await.expect("send");
+                let body = response.text().await.expect("response");
+                assert!(
+                    body.contains("hello") && body.contains("chatgpt/gpt-5"),
+                    "{body}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

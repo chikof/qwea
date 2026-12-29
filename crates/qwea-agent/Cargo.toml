@@ -10,6 +10,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+qwea-translate.workspace = true
+secrecy.workspace = true
+qwea-oauth.workspace = true
 qwea-wire.workspace = true
 qwea-proc.workspace = true
 base64.workspace = true

@@ -240,7 +240,7 @@ async fn session(
     };
     let (meter, warning) = cost::meter(config);
     notices.extend(warning);
-    let mut models = Models::new(settings.clone(), args, config.to_owned(), claude.clone());
+    let mut models = Models::new(settings.clone(), args, config.to_owned(), claude.clone())?;
     if let Some(target) = before.target.take() {
         models.current = target;
     }

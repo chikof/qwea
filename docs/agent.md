@@ -1,4 +1,5 @@
 # qwea agent
+For direct subscription access, run `qwea account login work --provider chatgpt`, then `qwea agent --account work --model chatgpt/gpt-5`. No router required. Alternatively set `account = "work"` and `model = "chatgpt/gpt-5"` under `[models.work]`. A stored Claude login works with `claude-*`. Account selection ignores `QWEA_KEY` and excludes URL, explicit key and Claude Code overrides. Without an account, `chatgpt/` requires the router. Codex does not enforce the agent's 16384-token budget.
 
 `qwea agent` is a terminal agent that talks to an Anthropic-compatible `/v1/messages` endpoint: the qwea router (default) or the Anthropic API. Three modes: plain chat, a coding agent with file and shell tools, and an orchestrator that delegates to sub-agents. Unix only.
 
@@ -70,7 +71,7 @@ url = "https://api.anthropic.com"
 key_file = "~/keys/work"
 ```
 
-A model with neither `claude_code` nor `url` goes through the router. Without `model`, its name is the model name. A `url` on another machine needs a `key_file`, so that `QWEA_KEY` is not sent to the wrong service. A server on this machine gets `QWEA_KEY` if it is set. For direct Anthropic API access, pass `--url https://api.anthropic.com` with no key: `ANTHROPIC_OAUTH_TOKEN` (else `CLAUDE_CODE_OAUTH_TOKEN`) is used as an Anthropic OAuth token with Claude Code request shaping. A `--key` value or `key_file` starting with `sk-ant-oat` is also treated as an OAuth token. An unknown setting is an error.
+A model with none of `account`, `claude_code` or `url` goes through the router. Without `model`, its name is the model name. A `url` on another machine needs a `key_file`, so that `QWEA_KEY` is not sent to the wrong service. A server on this machine gets `QWEA_KEY` if it is set. For direct Anthropic API access, pass `--url https://api.anthropic.com` with no key: `ANTHROPIC_OAUTH_TOKEN` (else `CLAUDE_CODE_OAUTH_TOKEN`) is used as an Anthropic OAuth token with Claude Code request shaping. A `--key` value or `key_file` starting with `sk-ant-oat` is also treated as an OAuth token. An unknown setting is an error.
 
 `qwea agent --model qwen` begins with that model and `/model qwen` switches to it in the middle of a conversation. `/model <name>` with a name that is not in the file asks for that model where the current one runs. The conversation goes on, but without the reasoning in earlier answers, which only the model that wrote it can read. If the new model holds less, the conversation is compacted before the next answer. The next request misses the prompt cache. Sub-agents started later use the new model. The switch lasts until you leave qwea.
 

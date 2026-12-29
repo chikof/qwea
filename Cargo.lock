@@ -2218,10 +2218,13 @@ dependencies = [
  "image",
  "jiff",
  "memchr",
+ "qwea-oauth",
  "qwea-proc",
+ "qwea-translate",
  "qwea-wire",
  "regex",
  "reqwest",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2241,6 +2244,7 @@ dependencies = [
  "image",
  "qwea-agent",
  "qwea-ledger",
+ "qwea-oauth",
  "qwea-proc",
  "qwea-router",
  "qwea-wire",
@@ -2261,20 +2265,34 @@ dependencies = [
 name = "qwea-ledger"
 version = "0.3.0"
 dependencies = [
- "base64 0.23.1",
- "getrandom 0.4.4",
  "jiff",
  "qwea-wire",
- "reqwest",
  "rusqlite",
+ "secrecy",
+ "serde",
+ "thiserror 2.0.26",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "qwea-oauth"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "http",
+ "jiff",
+ "qwea-ledger",
+ "qwea-wire",
+ "reqwest",
  "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.26",
  "tokio",
- "toml",
- "tracing",
 ]
 
 [[package]]
@@ -2308,6 +2326,7 @@ dependencies = [
  "http",
  "jiff",
  "qwea-ledger",
+ "qwea-oauth",
  "qwea-pool",
  "qwea-proc",
  "qwea-translate",
@@ -2342,7 +2361,6 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "thiserror 2.0.26",
 ]
 

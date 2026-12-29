@@ -13,7 +13,7 @@ pub(crate) enum CliError {
     #[error(transparent)]
     Ledger(#[from] qwea_ledger::LedgerError),
     #[error(transparent)]
-    OAuth(#[from] qwea_ledger::OAuthError),
+    OAuth(#[from] qwea_oauth::OAuthError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("not an Anthropic OAuth token (expected `sk-ant-oat...`)")]

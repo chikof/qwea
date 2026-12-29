@@ -16,7 +16,8 @@ const BATCH_MAX: usize = 256;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ordered schema migrations; `PRAGMA user_version` holds how many have been applied.
-const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
+const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
+const MIGRATION_V4: &str = "ALTER TABLE oauth_credentials ADD COLUMN provider TEXT NOT NULL DEFAULT 'anthropic'; ALTER TABLE oauth_credentials ADD COLUMN account_id TEXT;";
 
 const MIGRATION_V1: &str = "
 CREATE TABLE usage (
@@ -368,6 +369,20 @@ mod test {
         }
     }
 
+    #[test]
+    fn migrates_claude_subscription() {
+        let dir = TempDir::new();
+        let db = rusqlite::Connection::open(dir.db()).expect("db");
+        for sql in &MIGRATIONS[..3] {
+            db.execute_batch(sql).expect("schema");
+        }
+        db.execute_batch("PRAGMA user_version=3; INSERT INTO oauth_credentials(label,access_token,refresh_token,expires_at) VALUES ('a','access','refresh',100);").expect("seed");
+        let store = crate::OAuthStore::open(dir.db()).expect("upgrade");
+        let row = store.load("a").expect("load").expect("row");
+        assert_eq!(row.provider, qwea_wire::Provider::Anthropic);
+        assert_eq!(row.access_token(), "access");
+        assert!(row.account_id.is_none());
+    }
     fn rec(
         ts_ms: i64,
         account: &str,
